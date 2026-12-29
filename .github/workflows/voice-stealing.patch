@@ -1,0 +1,332 @@
+--- a/third_party/picofaced5/include/d5_engine/d5_patch.h
++++ b/third_party/picofaced5/include/d5_engine/d5_patch.h
+@@ -79,8 +79,19 @@
+         chorus_.set_balance(spec.chorus.balance);
+     }
+ 
+-    // Returns false when the pool had nothing to give and the note was
+-    // dropped -- the caller uses that to leave everything else alone too.
++    // 0: authentic D-50; 1: reclaim notes held only by sustain; 2: also reclaim the oldest physically held note.
++    // The mask belongs to the audio-thread MIDI controller.
++    void set_voice_stealing(unsigned mode, const uint32_t* pedal_held) {
++        steal_mode_ = mode <= 2u ? mode : 0u;
++        pedal_held_ = pedal_held;
++    }
++
++    bool has_key(int note) const {
++        for (int i = 0; i < kVoices; ++i) if (key_[i] && note_[i] == note) return true;
++        return false;
++    }
++
++    // Returns false when the full pool's selected policy declined to replace a voice.
+     bool note_on(int note, float velocity) {
+         // The slot comes off a free list, first in first out -- the D-50
+         // keeps one per tone at 0xC330/0xC338, entries holding slot+1 with
+@@ -97,18 +108,34 @@
+         // dropped note is invisible to it -- no phase reset, no delay
+         // restart, nothing.
+         const bool from_silence = !sounding();
++        int slot = -1;
+         if (q_count_ == 0) {
+-            // Cannot happen while note-offs arrive in pairs -- the pool
+-            // and the governor's limit are the same number. If a note-off
+-            // was ever lost and no finger is down, take the pool back.
+-            bool any_key = false;
+-            for (int i = 0; i < kVoices; ++i) any_key = any_key || key_[i];
+-            if (any_key) return false;
+-            refill_free_list();
+-        }
+-        const int slot = free_q_[q_head_];
+-        q_head_ = (q_head_ + 1) % kVoices;
+-        --q_count_;
++            // Never take a slot above the current cap. Prefer pedal-only
++            // notes in either modern mode; a silent slot first, then oldest.
++            bool chosen_pedal = false;
++            if (steal_mode_ != 0u) for (int i = 0; i < limit_; ++i) {
++                const int n = note_[i];
++                if (!key_[i] || n < 0 || n > 127) continue;
++                const bool pedal = pedal_held_ && ((pedal_held_[n >> 5] >> (n & 31)) & 1u);
++                if (!pedal && steal_mode_ != 2u) continue;
++                if (slot < 0 || (pedal != chosen_pedal ? pedal :
++                    (active_[i] != active_[slot] ? !active_[i] : age_[i] > age_[slot]))) {
++                    slot = i; chosen_pedal = pedal;
++                }
++            }
++            if (slot < 0) {
++                bool any_key = false;
++                for (int i = 0; i < kVoices; ++i) any_key = any_key || key_[i];
++                if (any_key) return false;
++                refill_free_list();
++            }
++        }
++        if (slot < 0) {
++            if (q_count_ == 0) return false;
++            slot = free_q_[q_head_];
++            q_head_ = (q_head_ + 1) % kVoices;
++            --q_count_;
++        }
+         freed_[slot] = false;
+         shedding_[slot] = false;
+         // Sync roles per the note-transition handler (EPROM 0x28FC-0x2991):
+@@ -386,6 +413,8 @@
+     uint8_t free_q_[kVoices] = {};
+     int q_head_ = 0;
+     int q_count_ = 0;
++    unsigned steal_mode_ = 0;
++    const uint32_t* pedal_held_ = nullptr;
+     bool freed_[kVoices] = {};      // slot is sitting in the free list
+     bool key_[kVoices] = {};        // its key is still down
+     bool shedding_[kVoices] = {};   // governor is already fading it out
+@@ -498,6 +527,11 @@
+         apply_limits();
+     }
+     int voice_cap() const { return cap_; }
++    void set_voice_stealing(unsigned mode, const uint32_t* basic_pedal, const uint32_t* sep_pedal) {
++        upper_.set_voice_stealing(mode, spec_.separate ? sep_pedal : basic_pedal);
++        lower_.set_voice_stealing(mode, basic_pedal);
++    }
++    bool tone_has_key(int tone, int note) const { return tone ? lower_.has_key(note) : upper_.has_key(note); }
+ 
+     // The sixteen-slot pool, cut the way the key mode cuts it: whole
+     // gives all of them to the upper tone (the D-50's sixteen-note
+--- a/d50/d50.h
++++ b/d50/d50.h
+@@ -55,6 +55,9 @@
+ /* The polyphony cap (issue #8): each tone's voices at most, 1..16 (16, the D-50's: 16 in Whole, 8 a tone in the other key modes). Kept over
+  * a program change; the CPU guard caps under it, never above (d50_voice_limit) */
+ void d50_voices(unsigned n);
++/* Full voice pool policy: authentic, pedal-only priority, or pedal priority then oldest held key. */
++enum { D50_STEAL_ORIGINAL, D50_STEAL_PEDAL, D50_STEAL_OLDEST };
++void d50_stealing(unsigned mode);
+ /* RPN 1, Fine Tuning, sets Master Tune as on the D-50 (issue #66): d50_midi_tune is the tune now (the low 8 bits, 0..100) and a count of
+  * the times MIDI set it (the bits above), for the panel to follow. d50_rpn_reset: the RPN null and Fine Tuning's bytes not received, as the
+  * D-50 does on a basic channel change and when mono starts with Control G.CH. */
+--- a/d50/d50.cpp
++++ b/d50/d50.cpp
+@@ -125,10 +125,11 @@
+ unsigned guard_hold, guard_calm;
+ int guard_cap = 16;
+ // The player's polyphony cap (issue #8, d50_voices: the FM-1 Setup page): each tone's voices at most, 1..16; the guard's cap never above it
++volatile unsigned voice_steal_mode = D50_STEAL_ORIGINAL;
+ volatile int voice_max = 16;                     // (written by the task, at once: an engine started after it begins with it)
+ 
+ enum : unsigned { kEvNote = 1, kEvBend = 2, kEvPanic = 3, kEvCc = 4, kEvPressure = 5, kEvTune = 6, kEvTranspose = 7, kEvMode = 8, kEvSep = 9,
+-                  kEvRpnReset = 10, kEvSensing = 11, kEvVoices = 12, kQueue = 64 };
++                  kEvRpnReset = 10, kEvSensing = 11, kEvVoices = 12, kEvSteal = 13, kQueue = 64 };
+ // The mono mode (issue #60): up to 8 parts, each one note at a time with its own bend. The audio interrupt's.
+ constexpr unsigned kMonoParts = 8;
+ struct Mono {
+@@ -393,6 +394,11 @@
+     voice_max = static_cast<int>(n < 1U ? 1U : n > 16U ? 16U : n);
+     push(kEvVoices << 24);                       // (the interrupt applies it to the sounding patch)
+ }
++extern "C" void d50_stealing(unsigned mode)
++{
++    voice_steal_mode = mode <= D50_STEAL_OLDEST ? mode : D50_STEAL_ORIGINAL;
++    push(kEvSteal << 24);
++}
+ extern "C" void d50_transpose(int semitones) { push(kEvTranspose << 24 | static_cast<unsigned>(semitones < -12 ? -12 : semitones > 12 ? 12 : semitones) + 12U); }
+ extern "C" void d50_pressure(unsigned value) { push(kEvPressure << 24 | (value & 127U)); }
+ 
+@@ -501,6 +507,7 @@
+     guard_cap = voice_max;                       // (the CPU guard's cap was the last patch's)
+     guard_hold = guard_calm = 0;
+     patch->cap_voices(voice_max);
++    patch->set_voice_stealing(voice_steal_mode, ctl.held, sep.held);
+     ctl.porta_switch = s.upper.voice.porta_switch;
+     ctl.porta_time = s.upper.voice.porta_time;
+     for (unsigned i = 0; i < 4; ++i) ctl.held[i] = 0;
+@@ -553,6 +560,7 @@
+         const int n = key;                       // (MIDI's: Key Transpose does not move it, #64)
+         sep.sounded[key] = static_cast<uint8_t>(n);
+         bit_set(sep.down, n, true);
++        if (voice_steal_mode != D50_STEAL_ORIGINAL && bit_of(sep.held, n)) patch->sep_note_off(n);
+         bit_set(sep.held, n, false);
+         patch->sep_note_on(n, static_cast<float>(velocity) / 127.0f);
+         return;
+@@ -1339,6 +1347,7 @@
+         const unsigned serial = spec_serial;
+         if (spec_live[serial & 1U]) {             // a SysEx edit of the temporary area: what sounds goes on (Patch::reconfigure)
+             patch->reconfigure(spec_at(serial & 1U));
++            patch->set_voice_stealing(voice_steal_mode, ctl.held, sep.held);
+             spec_done = serial;
+             apply_bend();                        // (the bender range or the level may be what was edited)
+             apply_volume();
+@@ -1369,6 +1378,8 @@
+             }
+             bit_set(ctl.down, note, velocity != 0);
+             if (velocity) {
++                // Modern policy: retriggering a pedal-only pitch first gives its old slot back.
++                if (voice_steal_mode != D50_STEAL_ORIGINAL && bit_of(ctl.held, note)) release_note(note);
+                 bit_set(ctl.held, note, false);  // (struck again under the pedal: the new note is the one held now)
+                 if (chase_applies()) chase_start(note, static_cast<unsigned>(velocity));
+                 else patch->note_on(note, velocity / 127.0f);
+@@ -1384,6 +1395,9 @@
+             guard_cap = voice_max;
+             guard_calm = 0;
+             if (patch) patch->cap_voices(guard_cap);
++            break;
++        case kEvSteal:
++            patch->set_voice_stealing(voice_steal_mode, ctl.held, sep.held);
+             break;
+         case kEvSensing: sensing_lost(); break;
+         case kEvRpnReset:                        // (0x5BEC, 0x4F89: the RPN null, Fine Tuning's bytes not received; #66)
+--- a/fm1base/app.c
++++ b/fm1base/app.c
+@@ -21,6 +21,8 @@
+ #define SETUP_STORE_SAVE 0x01u           /* the internal memory kept in the flash only with SAVE; 0 (the default): by itself after a dump */
+ #define SETUP_VOICES_SHIFT 1u            /* the polyphony cap (issue #8): 16 less each tone's voices at most, so 0 (an older record) is 16 */
+ #define SETUP_VOICES_MASK (15u << SETUP_VOICES_SHIFT)
++#define SETUP_STEAL_SHIFT 5u
++#define SETUP_STEAL_MASK (3u << SETUP_STEAL_SHIFT)
+ #define SET_OLD_BYTES 8u                 /* the record before midi (one without it loads, with midi 0: channel 1, omni on) */
+ #define SET_V2_BYTES 12u                 /* the record before tune and transpose (#57): it loads, with 440.0 Hz and no transpose */
+ #define MIDI_CHANNEL 0x0Fu               /* the basic channel, 0 .. 15 (1 .. 16 on the screen): also the SysEx device ID, as the D-50's */
+@@ -41,6 +43,10 @@
+ static uint8_t set_dirty;
+ #define VCURVE_MAX 5                     /* touch_curve's range (lib/touch.h): 0 as measured, + makes 127 harder to reach */
+ static uint32_t setup_voices(void) { return 16u - ((set.setup & SETUP_VOICES_MASK) >> SETUP_VOICES_SHIFT); }   /* 1..16 */
++static uint32_t setup_steal(void) {
++    uint32_t mode = (set.setup & SETUP_STEAL_MASK) >> SETUP_STEAL_SHIFT;
++    return mode <= D50_STEAL_OLDEST ? mode : D50_STEAL_ORIGINAL;
++}
+ static uint32_t midi_control(void)
+ {
+     uint32_t c = (set.midi & MIDI_CONTROL_MASK) >> MIDI_CONTROL_SHIFT;
+@@ -424,8 +430,9 @@
+         set.magic = SET_MAGIC;
+     }
+     set.midi &= MIDI_CHANNEL | MIDI_OMNI_OFF | MIDI_CONTROL_MASK | MIDI_LOCAL_OFF;   /* (Control was masked away before: #60, #67) */
+-    set.setup &= SETUP_STORE_SAVE | SETUP_VOICES_MASK;
++    set.setup &= SETUP_STORE_SAVE | SETUP_VOICES_MASK | SETUP_STEAL_MASK;
+     d50_voices(setup_voices());
++    d50_stealing(setup_steal());
+     if (set.vcurve < -VCURVE_MAX || set.vcurve > VCURVE_MAX)
+         set.vcurve = 0;
+     touch_curve(set.vcurve);                     /* (lib/touch.c keeps it over touch_on) */
+@@ -825,6 +832,10 @@
+         } else if (field == 2u) {
+             set.vcurve = (int8_t)clamp((int32_t)set.vcurve + step, -VCURVE_MAX, VCURVE_MAX);
+             touch_curve(set.vcurve);
++        } else if (field == 3u) {
++            uint32_t mode = (uint32_t)clamp((int32_t)setup_steal() + (step > 0 ? 1 : -1), 0, D50_STEAL_OLDEST);
++            set.setup = (uint8_t)((set.setup & ~SETUP_STEAL_MASK) | mode << SETUP_STEAL_SHIFT);
++            d50_stealing(mode);
+         } else {
+             uint32_t v = (uint32_t)clamp((int32_t)setup_voices() + step, g->f[1].lo, g->f[1].hi);
+             set.setup = (uint8_t)((set.setup & ~SETUP_VOICES_MASK) | (16u - v) << SETUP_VOICES_SHIFT);
+@@ -1558,6 +1569,7 @@
+                 own[0] = (uint8_t)(set.setup & SETUP_STORE_SAVE ? 1u : 0u);
+                 own[1] = (uint8_t)setup_voices();
+                 own[2] = (uint8_t)(set.vcurve + VCURVE_MAX);   /* (shown -5 .. +5: LCD_SHOW_CURVE) */
++                own[3] = (uint8_t)setup_steal();
+             } else if (g->own == LCD_OWN_MIDI)
+                 midi_values(own);
+             lcd_page_screen(ui.page, set.bank ? 'C' : 'I', p, pb, g->own == LCD_OWN_TONE ? pb + page_base(g) : own,
+--- a/fm1base/d50_lcd.h
++++ b/fm1base/d50_lcd.h
+@@ -202,7 +202,7 @@
+                                                                                         * 0x7CB6, 6 each); Auto or SAVE (#22) */
+        LCD_SHOW_LF, LCD_SHOW_HF, LCD_SHOW_HQ, LCD_SHOW_GAIN,     /* the EQ's (#8): its low and high frequency and Q from the firmware's tables
+                                                                   * (0x7B1D), a gain 0..24 as -12..+12 */
+-       LCD_SHOW_CURVE };                                          /* the keys' velocity curve (#93): 0..10 as -5..+5 */
++       LCD_SHOW_CURVE, LCD_SHOW_STEAL };                                          /* the keys' velocity curve (#93): 0..10 as -5..+5 */
+ enum { LCD_OWN_PATCH, LCD_OWN_MIDI, LCD_OWN_SETUP, LCD_OWN_TONE };   /* whose the values are: the patch block's, app.c's (lcd_page_screen
+                                                                       * own[]), or the selected tone's common block (own, its 64 bytes) */
+ typedef struct {
+@@ -240,8 +240,9 @@
+     /* the FM-1's own settings, which a D-50 has not (issue #22; the words are ours): K1 Store, when the internal memory is kept in the flash,
+      * Auto (by itself after a dump) or SAVE (with SAVE); K2 Voices, the polyphony cap (#8): each tone's voices at most, 1..16; K3 VCrv, the
+      * keys' velocity curve (#93), -5..+5 */
+-    {"FM-1 Setup", "Store $$$$  Voices$$$  VCrv$$$", 3,
+-     {{0, 0, 1, 6, LCD_SHOW_STORE}, {1, 1, 16, 18, LCD_SHOW_NUM}, {2, 0, 10, 27, LCD_SHOW_CURVE}}, LCD_OWN_SETUP},
++    {"FM-1 Setup", "Store$$$$ Vcs$$$ VCrv$$$ Steal$$$$$$", 4,
++     {{0, 0, 1, 5, LCD_SHOW_STORE}, {1, 1, 16, 13, LCD_SHOW_NUM}, {2, 0, 10, 21, LCD_SHOW_CURVE},
++      {3, 0, 2, 30, LCD_SHOW_STEAL}}, LCD_OWN_SETUP},
+ };
+ static void lcd_page_screen(uint32_t page, char memory, uint32_t program, const uint8_t *p, const uint8_t *own, uint32_t cursor)
+ {
+@@ -281,6 +282,9 @@
+             lcd_put(1, f->col, v ? " ON" : "OFF", 3);
+         } else if (f->show == LCD_SHOW_STORE) {
+             lcd_put(1, f->col, v ? "SAVE" : "Auto", 4);
++        } else if (f->show == LCD_SHOW_STEAL) {
++            static const char modes[] = "Orig  Pedal Oldest";
++            lcd_put(1, f->col, modes + 6u * v, 6);
+         } else if (f->show == LCD_SHOW_CONTROL) {
+             static const char control[] = " B.CH  G.CH MdeOff";   /* (0x7CB6) */
+             lcd_put(1, f->col, control + 6u * v, 6);
+--- /dev/null
++++ b/tools/d50_host/test_steal.cpp
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// DUAL sustain/voice-allocation regression; run with test_sysex.ps1 -Test test_steal.
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#define FM1_D50_PROF 0
++namespace {
++uint8_t data[700000];
++uint32_t data_len;
++}
++extern "C" {
++const uint8_t *app_d50_data(uint32_t *len)
++{
++    if (len) *len = data_len;
++    return data_len ? data : nullptr;
++}
++int plat_cpu2_on(void) { return 0; }
++int plat_cpu2_run(void (*)(uint32_t), uint32_t) { return -1; }
++int plat_cpu2_wait(void) { return 0; }
++uint32_t plat_ticks24(void) { return 0; }
++}
++extern "C" {
++#include "../../d50/d50_inflate.c"
++}
++#include "../../d50/d50.cpp"
++
++namespace {
++int fails = 0;
++void check(bool ok, const char *what)
++{
++    printf("  %s %s\n", ok ? "ok  " : "FAIL", what);
++    if (!ok) ++fails;
++}
++int32_t out[2 * 512];
++void run(unsigned blocks = 1)
++{
++    for (unsigned i = 0; i < blocks; ++i) {
++        memset(out, 0, sizeof out);
++        d50_render(out, 96);
++    }
++}
++bool both(int note) { return patch->tone_has_key(0,note) && patch->tone_has_key(1,note); }
++void on(int n) { d50_note(n, 100); run(4); }
++void off(int n) { d50_note(n, 0); run(4); }
++void pedal(bool on) { d50_cc(64, on ? 127 : 0); run(4); }
++void reset(unsigned mode) { d50_panic(); d50_voices(2); d50_stealing(mode); run(4); }
++}
++int main(int argc, char **argv) {
++    if (argc != 2) { fprintf(stderr, "usage: test_steal <factory-containing.fmd5>\n"); return 2; }
++    FILE *fh = fopen(argv[1], "rb"); if (!fh) { perror(argv[1]); return 2; }
++    data_len = static_cast<uint32_t>(fread(data, 1, sizeof data, fh)); fclose(fh);
++    if (!d50_bind_flash()) return 2;
++    d50_program(0); run(4);  // Factory Fantasia: DUAL, both tones active.
++    reset(D50_STEAL_ORIGINAL); pedal(true); on(60); off(60); on(62); on(64);
++    check(both(60) && both(62) && !both(64), "Orig: rejects new note at full pedal-held pool");
++    reset(D50_STEAL_PEDAL); pedal(true); on(60); off(60); on(62); on(64);
++    check(!both(60) && both(62) && both(64), "Pedal: reclaims released key before held keys");
++    pedal(false); check(both(62) && both(64), "pedal up does not release the replacement or physically held key");
++    reset(D50_STEAL_PEDAL); on(60); on(62); on(64);
++    check(both(60) && both(62) && !both(64), "Pedal: never steals a physically held key");
++    reset(D50_STEAL_OLDEST); on(60); on(62); on(64);
++    check(!both(60) && both(62) && both(64), "Oldest: reclaims oldest key when no pedal voice exists");
++    reset(D50_STEAL_OLDEST); pedal(true); on(60); on(62); off(62); on(64);
++    check(both(60) && !both(62) && both(64), "Oldest: prefers pedal-only even if younger");
++    reset(D50_STEAL_PEDAL); pedal(true); on(60); off(60); on(62); on(60);
++    check(both(60) && both(62) && patch->tone_keys_down(0) == 2 && patch->tone_keys_down(1) == 2, "Pedal: retrigger of held pitch reuses its slot");
++    d50_panic(); run(4); check(patch->keys_down() == 0, "all notes cleared by panic");
++    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
++    return fails ? 1 : 0;
++}
