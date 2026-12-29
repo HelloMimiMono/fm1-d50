@@ -17,6 +17,7 @@ jobs:
       sdk: true
       build: |
         set -euo pipefail
+        sed -i 's/\r$//' d50/d50.h d50/d50.cpp fm1base/app.c fm1base/d50_lcd.h
         git apply --check .github/workflows/voice-stealing.patch
         git apply .github/workflows/voice-stealing.patch
         base="$RUNNER_TEMP/fm1-base"
