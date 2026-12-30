@@ -1,0 +1,39 @@
+name: D50 Authentic Hybrid
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    uses: zvenson/fm1-build/.github/workflows/build.yml@v1
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    with:
+      sdk: true
+      build: |
+        set -euo pipefail
+        sed -i 's/\r$//' d50/d50.h d50/d50.cpp fm1base/app.c fm1base/d50_lcd.h third_party/picofaced5/include/d5_engine/*.h third_party/picofaced5/tools/d5_extract/d5_sample_table.json
+        git apply --check .github/workflows/voice-stealing.patch
+        git apply .github/workflows/voice-stealing.patch
+        git apply --check .github/workflows/sound-authenticity.patch
+        git apply .github/workflows/sound-authenticity.patch
+        base="$RUNNER_TEMP/fm1-base"
+        bash tools/ci/fetch_platform.sh "$base"
+        sudo apt-get install -y -qq libfribidi0
+        python3 -c "from PIL import features; assert features.check('raqm'), 'Pillow without raqm'"
+        python3 tools/ci/make_pcm_table.py roms/gen
+        if [ -e roms/out/d50_fm1base.fmd5 ]; then echo 'D-50 data on the runner'; exit 1; fi
+        g++ -std=c++17 -O1 -DD5_HOST_BUILD -DD5_REVERB_INT16 -DD5_REVERB_EXTERNAL_POOL -I third_party/picofaced5/include tools/d50_host/test_reverb.cpp -o /tmp/d50-test-reverb
+        /tmp/d50-test-reverb
+        mkdir -p build/release-assets
+        python3 "$base/tools/build.py" fm1base --no-ble
+        cp fm1base/build/d50.fwsc build/release-assets/
+        if ls fm1base/build/*-res.bin >/dev/null 2>&1; then echo 'a resource region was built'; exit 1; fi
+        cp fm1base/build/firmware.json build/release-assets/
+        ls -l build/release-assets
+      packages: build/release-assets/*

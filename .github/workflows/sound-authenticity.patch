@@ -1,0 +1,2049 @@
+--- a/third_party/picofaced5/include/d5_engine/d5_effects.h
++++ b/third_party/picofaced5/include/d5_engine/d5_effects.h
+@@ -106,11 +106,13 @@
+ inline constexpr float kLowEqFreq[16] = {
+     63, 75, 88, 105, 125, 150, 175, 210, 250, 300, 350, 420, 500, 600, 700, 840};
+ #ifndef D5_EQ_HIGH_SHELF
+-#define D5_EQ_HIGH_SHELF 1   // fm1-d50 (issue #97): 1 a cut in the high band is a shelf, 0 every high band the peak with its Q as before
+-#endif
++#define D5_EQ_HIGH_SHELF 0   // fm1-d50: 0 every high band the peak with its Q (VC-1 and the VST: a cut is a dip, -12 at 2 kHz Q 4 reads -7.4 / -7.2 / -1.8 dB at 1.6 / 2.5 / 4 kHz on the VST, -8.1 / -7.9 / -2.7 here; the shelf read -3.7 / -8.3 / -11.0); 1 the shelf of issue #97
++#endif
++// fm1-d50: the centres Roland's D-50 VST puts its high band at (fitted, cut 12 dB, Q byte 4, a 33 Hz comb from 33 Hz to 14 kHz),
++// the top four lifted by what 32 kHz takes off them here; the panel's 250 / 300 / 350 kept (the VST's fits there are poor).
+ inline constexpr float kHighEqFreq[22] = {
+-    250, 300, 350, 420, 500, 600, 700, 840, 1000, 1200, 1400, 1700,
+-    2000, 2400, 2800, 3400, 4000, 4800, 5700, 6700, 8000, 9500};
++    250, 300, 350, 402, 490, 582, 689, 821, 956, 1156, 1399, 1656,
++    2000, 2377, 2824, 3358, 3986, 4736, 5658, 6675, 8070, 9621};
+ inline constexpr float kHighEqQ[9] = {0.3f, 0.5f, 0.7f, 1.0f, 1.4f,
+                                       2.0f, 3.0f, 4.2f, 6.0f};
+ 
+@@ -127,6 +129,7 @@
+     void configure(const EqSpec& spec, float sr) {
+         retune(spec, sr);
+         low_.reset();
++        sh_x1_ = sh_y1_ = 0.0f;
+         high_.reset();
+     }
+ 
+@@ -143,7 +146,16 @@
+         else
+             high_.set_peaking(kHighEqFreq[hf], kHighEqQ[hq], spec.high_gain_db, sr);
+ #else
+-        high_.set_peaking(kHighEqFreq[hf], kHighEqQ[hq], spec.high_gain_db, sr);
++        // fm1-d50: the band's Q is that of its denominator, 1.66 x the table's for a boost and 0.59 x for a cut (RBJ Q = that / A,
++        // A = 10^(gain / 40)): Roland's D-50 VST fitted at 2 kHz, Q byte 4 (1.4), gains -12 / -9 / -6 / -3 / -2 / +2 / +3 / +6 /
++        // +9 / +12 dB reads RBJ Q 1.65 / 1.39 / 1.17 / 0.99 / 0.93 / 2.07 / 2.00 / 1.66 / 1.40 / 1.17 (this law: 1.65 / 1.39 / 1.17 /
++        // 0.98 / 0.93 / 2.07 / 1.95 / 1.64 / 1.38 / 1.16), the same factors at Q 0.3 and 6 and at 700 Hz. The plain RBJ Q made
++        // every boost too wide and every cut too narrow (a Calliope-style +12 dB band at 420 Hz: the low skirt 3.5 dB short).
++        {
++            const float g = spec.high_gain_db;
++            const float qd = kHighEqQ[hq] * (g >= 0.0f ? 1.66f : 0.59f);
++            high_.set_peaking(kHighEqFreq[hf], qd * std::pow(10.0f, -g / 40.0f), g, sr);
++        }
+ #endif
+         // A boost costs headroom: Roland's D-50 VST pulls the whole signal
+         // down by half the boost (+12 dB low shelf: shelf +5.5, the rest
+@@ -154,13 +166,32 @@
+         makeup_ = std::pow(10.0f, -0.5f * boost / 20.0f);
+         // fm1-d50: both bands at 0 dB are exact identities (b == a), so the two biquads are skipped
+         flat_ = spec.low_gain_db == 0.0f && spec.high_gain_db == 0.0f;
+-    }
+-
+-    float D5_HOT(process)(float x) { return flat_ ? x : makeup_ * high_.process(low_.process(x)); }
++        // fm1-d50: the tone's fixed low shelf, there with the EQ flat. Roland's D-50 VST has every tone 2.3 dB down at DC, 1 dB at
++        // 110 Hz and 0.3 at 300 against the engine (synth and PCM partials alike, saw/square notes 24/36, PCM waves 61/76/100 at
++        // note 36: fitted within 0.5 dB from 32 to 570 Hz): a first-order shelf, H(s) = (s + G w) / (s + w), G -2.3 dB, w 2 pi 137 Hz.
++#ifndef D5_TONE_SHELF_DB
++#define D5_TONE_SHELF_DB -2.6f   // fm1-d50: -2.6 since s36 (suite scan -2.0 / -2.3 / -2.6 / -2.9)
++#endif
++        {
++            const float G = std::pow(10.0f, D5_TONE_SHELF_DB / 20.0f);
++            const float k = std::tan(kPiE * 137.0f / sr);
++            sh_b0_ = (1.0f + G * k) / (1.0f + k);
++            sh_b1_ = (G * k - 1.0f) / (1.0f + k);
++            sh_a1_ = (k - 1.0f) / (1.0f + k);
++        }
++    }
++
++    float D5_HOT(process)(float x) {
++        const float y = sh_b0_ * x + sh_b1_ * sh_x1_ - sh_a1_ * sh_y1_;
++        sh_x1_ = x; sh_y1_ = y;
++        return flat_ ? y : makeup_ * high_.process(low_.process(y));
++    }
+ 
+ private:
+     float makeup_ = 1.0f;
+     bool flat_ = false;
++    static constexpr float kPiE = 3.14159265358979323846f;
++    float sh_b0_ = 1.0f, sh_b1_ = 0.0f, sh_a1_ = 0.0f, sh_x1_ = 0.0f, sh_y1_ = 0.0f;
+     D5_INL static int clamp_index(int v, int n) { return v < 0 ? 0 : (v >= n ? n - 1 : v); }
+     Biquad low_{};
+     Biquad high_{};
+@@ -170,32 +201,79 @@
+ 
+ // The eight panel types by the Owner's Manual's names (p. 29): Chorus 1,
+ // Chorus 2, Flanger 1, Flanger 2, Feedback Chorus, Tremolo, Chorus Tremolo,
+-// Dimension. Two of them are measured on Roland's D-50 VST with one
+-// sawtooth partial, chorus balance 100 (wet only), reverb off (03.09.2026):
+-// type 1 is a single modulated delay whose two outputs sweep in opposite
+-// directions and are each other's inverse (depth 0: L = -R exactly), and
+-// type 6 is a stereo tremolo with no pitch modulation at all, its two
+-// sides in counter-phase, about 15 dB deep at panel depth 50 and running
+-// at twice the chorus LFO. The base delays, spreads, feedbacks and voice
+-// counts of the other six are still by name only.
++// Dimension.
++// fm1-d50: every type is measured on Roland's D-50 VST (one sawtooth partial at 16 Hz, chorus balance 100 against 0, reverb
++// off, fresh-process renders): the wet against the dry as a time-varying impulse response, static at depth 0 and tracked
++// over time at depth 50 on a slow rate, plus the wet's pitch and envelope tracks at rates 0..100 and depths 0..100. Each
++// type is a set of taps on one delay line, each still or riding a sweep (a triangle or a sine; the right side's sweep half a
++// turn from the left's), an optional feedback into the line from a still delay or from one of the taps, and for types 6 and
++// 7 a counter-phased tremolo on its own rate law. Gains are the wet's: the left output is dry + wet_l, the right dry - wet_r;
++// the tap shapes are the impulse responses', the levels set so each side's wet-to-dry RMS meets the VST's within 0.5 dB.
++struct ChorusTap {
++    float ms;            // delay at rest
++    float swing;         // sweep (+- ms) at panel depth 100, linear in depth; < 0: kChorus1Swing
++    float g;             // gain into the side's wet
++    unsigned char side;  // 0 left, 1 right
++    unsigned char turn;  // 0: the sweep as is, 1: half a turn on (the counter-sweep)
++};
++
+ struct ChorusType {
+-    float base_ms;
+-    float spread_ms;
+-    int voices;          // modulated delay reads; 0 = no delay at all
+-    float feedback;
+-    bool tremolo;        // amplitude modulation on top (types 6 and 7)
++    int taps;
++    ChorusTap tap[4];
++    float rate_off;      // the sweep's rate law: 0.0985 Hz a panel step above this panel value, at least 0.0985 Hz
++    bool tri;            // triangle sweep (else a sine)
++    float min_ms;        // no sweep reads nearer than this (the flangers bottom out there on the VST)
++    float fb;            // feedback into the line ...
++    float loop_ms;       // ... from this still delay, or
++    int loop_tap;        // ... from this tap (>= 0)
++    float am_off;        // < 0: no tremolo; else the tremolo's rate law like rate_off
++    float am_m0, am_md;  // tremolo: the wet's gain 1 +- (am_m0 + am_md * panel depth, at most 1)
++    float d_off;         // the sweep's depth law: still up to this panel depth, then the tap's swing x d_gain per 100 steps
++    float d_gain;
+ };
+ 
+ inline constexpr ChorusType kChorusTypes[8] = {
+-    {12.0f, 0.0f,  1, 0.00f, false},   // 1  Chorus 1 (measured)
+-    {18.0f, 0.0f,  1, 0.20f, false},   // 2  Chorus 2
+-    { 2.0f, 0.0f,  1, 0.50f, false},   // 3  Flanger 1
+-    { 3.5f, 0.0f,  1, 0.70f, false},   // 4  Flanger 2
+-    {12.0f, 0.0f,  1, 0.45f, false},   // 5  Feedback Chorus
+-    { 0.0f, 0.0f,  0, 0.00f, true },   // 6  Tremolo (measured)
+-    {12.0f, 0.0f,  1, 0.00f, true },   // 7  Chorus Tremolo
+-    { 8.0f, 5.0f,  2, 0.00f, false},   // 8  Dimension
+-};
++    // 1  Chorus 1: -0.60 at 15.5 ms (still) and +0.73 at 31 ms on a triangle, the right side the mirror image half a turn
++    //    behind; the swing by kChorus1Swing
++    {4, {{15.5f, 0.0f, -0.60f, 0, 0}, {31.0f, -1.0f, 0.73f, 0, 0}, {15.5f, 0.0f, -0.60f, 1, 0}, {31.0f, -1.0f, 0.73f, 1, 1}},
++     46.0f, true, 0.0f, 0.0f, 0.0f, -1, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
++    // 2  Chorus 2: left -0.29 at 19.5 (still) and -0.58 at 29.0 on a triangle; right -0.57 at 27.5 (the counter-sweep) and
++    //    -0.29 at 28.5; the right tap feeds back at 0.47 (echoes at 2 x 27.5 and 19.5 + 27.5). The tap tracks swing +-1.0 ms at
++    //    depth 50; +-1.3 / 1.1 here meet the wet's pitch wobble (VST 147 / 79 cents at rate 75, 222 / 119 at 100)
++    {4, {{19.5f, 0.0f, -0.29f, 0, 0}, {29.0f, 2.6f, -0.58f, 0, 0}, {27.5f, 2.9f, -0.57f, 1, 1}, {28.5f, 0.0f, -0.29f, 1, 0}},
++     23.0f, true, 0.0f, 0.47f, 0.0f, 2, -1.0f, 0.0f, 0.0f, 39.0f, 3.3f},
++    // 3  Flanger 1: -0.70 at 2.0 (+-3.1 ms at depth 50, a triangle, not nearer than 0.7) and -0.57 still beside it (left 2.5,
++    //    right 3.5), the line fed back from 3.5 ms at 0.5
++    {4, {{2.0f, 6.2f, -0.78f, 0, 0}, {2.5f, 0.0f, -0.63f, 0, 0}, {2.0f, 6.2f, -0.80f, 1, 1}, {3.5f, 0.0f, -0.62f, 1, 0}},
++     46.0f, true, 0.7f, 0.5f, 3.5f, -1, -1.0f, 0.0f, 0.0f, 36.0f, 2.6f},
++    // 4  Flanger 2: -0.87 at 5.0 left / 6.0 right (a triangle, not nearer than 1.0; +-2.0 ms at depth 50 meets the VST's pitch
++    //    wobble, 169 cents at rate 75, 274 at 100) and -0.42 still at 2.5 / 3.5, the line fed back from 6.05 ms at 0.45
++    {4, {{5.0f, 4.0f, -1.09f, 0, 0}, {2.5f, 0.0f, -0.53f, 0, 0}, {6.0f, 4.0f, -1.09f, 1, 1}, {3.5f, 0.0f, -0.51f, 1, 0}},
++     41.0f, true, 1.0f, 0.45f, 6.05f, -1, -1.0f, 0.0f, 0.0f, 37.0f, 4.3f},
++    // 5  Feedback Chorus: one tap a side, -0.75 at 9.55 left and -0.86 at 2.0 right, +-0.25 ms sine at depth 50 in counter-
++    //    sweep (pitch tracks -1.00); no echo above -30 dB at depth 0
++    {2, {{9.55f, 0.5f, -0.93f, 0, 0}, {2.0f, 0.5f, -0.95f, 1, 1}, {}, {}},
++     25.0f, false, 0.0f, 0.0f, 0.0f, -1, -1.0f, 0.0f, 0.0f, 47.0f, 19.8f},
++    // 6  Tremolo: the dry inverted 0.5 ms late, no sweep; counter-phased tremolo at 0.0985 Hz a step above 21, the gain
++    //    1 +- 0.38 at depth 0 (6.9 dB p2p), 0.74 at 50 (17 dB), near 1 from 75
++    {2, {{0.5f, 0.0f, -1.0f, 0, 0}, {0.5f, 0.0f, -1.0f, 1, 0}, {}, {}},
++     46.0f, false, 0.0f, 0.0f, 0.0f, -1, 21.0f, 0.38f, 0.72f, 0.0f, 1.0f},
++    // 7  Chorus Tremolo: -0.87 at 15.5 (+-0.67 ms sine at depth 50: 34 cents at rate 75, counter-sweep right, rate above 45)
++    //    and -0.28 at 0.5;
++    //    tremolo above 20, 5 dB p2p at depth 0, 11 at 50, 20 at 75
++    {4, {{15.5f, 1.35f, -0.87f, 0, 0}, {0.5f, 0.0f, -0.28f, 0, 0}, {15.5f, 1.35f, -0.82f, 1, 1}, {0.5f, 0.0f, -0.28f, 1, 0}},
++     36.0f, false, 0.0f, 0.0f, 0.0f, -1, 20.0f, 0.27f, 0.6f, 47.0f, 8.0f},
++    // 8  Dimension: one tap, -0.87 at 3.5 ms, +-0.5 ms sine at depth 50 (pitch 30 cents at 2.8 Hz), right in counter-sweep;
++    //    the depth law still to 40, then x6 per 100 steps (the VST's L/R correlation 0.45 / 0.55 at depth 50 / 100)
++    {2, {{3.5f, 1.0f, -1.0f, 0, 0}, {3.5f, 1.0f, -1.0f, 1, 1}, {}, {}},
++     46.0f, false, 0.0f, 0.0f, 0.0f, -1, -1.0f, 0.0f, 0.0f, 40.0f, 6.0f},
++};
++
++// fm1-d50: Chorus 1's swing (+- ms) at panel depth 0, 12.5, 25 .. 100, interpolated. The VST: still up to about 12 (no pitch
++// movement, no level movement at 10), +-0.95 ms at 25 and +-2.97 at 50 (delay tracks of the moving tap); above 50 the tracks smear
++// and the points are set so the wet's pitch wobble meets the VST's (p2p 108 cents at 75, 193 at 100, rate 50). At 100 the tap
++// reaches 47.5 ms, the end of the line.
++inline constexpr float kChorus1Swing[9] = {0.0f, 0.05f, 1.05f, 2.1f, 3.2f, 5.3f, 9.7f, 13.3f, 16.5f};
+ 
+ struct ChorusSpec {
+     int type = 0;             // 0..7, panel 1..8
+@@ -211,10 +289,10 @@
+         spec_ = spec;
+         mix_gains();
+         sr_ = sr;
+-        phase_ = 0.0f;
++        phase_ = am_phase_ = 0.0f;
+         primed_ = false;
+         stride_ = tstride_ = 0;
+-        inc_ = rate_hz(spec.rate) / sr;
++        set_rates();
+         for (int i = 0; i < kMaxDelay; ++i) buf_[i] = 0.0f;
+         write_ = 0;
+     }
+@@ -224,25 +302,21 @@
+     void set_balance(float b) { spec_.balance = clamp01(b); mix_gains(); }
+     // Type and depth are read per sample, the rate only sets the LFO step:
+     // none of them needs the delay line cleared, so a knob turn is silent.
+-    void set_type(int t) { spec_.type = t < 0 ? 0 : (t > 7 ? 7 : t); primed_ = false; }   // fm1-d50: re-primes the strided delays
++    void set_type(int t) { spec_.type = t < 0 ? 0 : (t > 7 ? 7 : t); primed_ = false; set_rates(); }   // fm1-d50: re-primes the strided delays; the rate law is the type's
+     void set_depth(float d) { spec_.depth = clamp01(d); }
+     void set_rate(float r) {
+         spec_.rate = clamp01(r);
+-        inc_ = rate_hz(spec_.rate) / sr_;
+-    }
+-
+-    // Panel rate to Hz, from the VST's wet pitch modulation: 1.3-1.6 Hz at
+-    // panel 50, 7.4 Hz at 100, about half a hertz at 0 -- an exponential of
+-    // 0.28 Hz to 7.4 Hz. The specification sheet's 0.098-20 Hz that stood
+-    // here was the chip's range, not the panel's.
+-    static float rate_hz(float r) { return 0.28f * std::pow(26.0f, clamp01(r)); }
+-    // Panel depth to the delay swing, linear: +-2.4 ms at 100, +-1.1 to
+-    // 2.1 at 50 on the VST (rms of the wet's pitch track with the quiet
+-    // moments dropped -- percentiles of that track count the spikes where
+-    // the sweeping wet cancels, and read four times too much; that first
+-    // reading turned Arco Strings into a swarm of bees). Through the
+-    // pitch-mod depth curve it was 0.125 ms at 50.
+-    static constexpr float kSwingMs = 2.4f;
++        set_rates();
++    }
++
++    // fm1-d50: the VST, rendered with its parameters settled, runs Chorus 1 at 0.39 Hz at panel 50, 2.86 at 75, 5.31 at 100 and
++    // 0.1 Hz anywhere below 47: 0.0985 Hz a step above a per-type offset (ChorusType::rate_off), each type its own; the
++    // tremolos' amplitude on a law of the same kind (am_off).
++    static float rate_hz(float r, int type = 0) { return step_hz(r, kChorusTypes[clamp_index(type, 8)].rate_off); }
++    static float step_hz(float r, float off) {
++        const float steps = clamp01(r) * 100.0f - off;
++        return 0.0985f * (steps > 1.0f ? steps : 1.0f);
++    }
+ 
+     // Mono is the L/MONO jack of the real unit: dry + wet, exactly what the
+     // left side carries. Averaging l and r would cancel the anti-phase wet
+@@ -255,62 +329,67 @@
+ 
+     // Stereo the way the Roland effects of the era do it, and the way the
+     // VST measures: the left side takes dry + wet, the right side dry minus
+-    // a second wet whose delay sweeps the other way. At depth 0 the two
+-    // wets coincide and the sides are exact inverses (VST: correlation
+-    // -1.00); with depth the sweeps pull them apart. The reverb no longer
+-    // sees this pair -- it has its own mono send (Reverb::process) -- so
+-    // the inversion can be exact without starving the room.
++    // its own wet. The reverb no longer sees this pair -- it has its own mono
++    // send (Reverb::process).
+     void D5_HOT(process)(float x, float& l, float& r) {
+         const ChorusType& t = kChorusTypes[clamp_index(spec_.type, 8)];
+         const float d = clamp01(spec_.depth);
+-        float wl = 0.0f, wr = 0.0f;
+-        if (t.voices == 0) {
+-            wl = x;
+-            wr = x;
+-        } else {
+-            // fm1-d50: the delays (two sines a voice) are worked out every kStride samples and interpolated in between: the
+-            // sweep moves by about a tenth of a sample per sample at the fastest, so the line is within 1e-3 sample of the sine.
+-            if (stride_ == 0) {
+-                const float swing = d * kSwingMs;
+-                const float ahead = phase_ + kStride * inc_;
+-                for (int v = 0; v < t.voices; ++v) {
+-                    const float ph = ahead + static_cast<float>(v) / t.voices;   // wraps on its own
+-                    const float ms = t.base_ms + t.spread_ms * v;
+-                    // The right side sweeps 0.3 of a turn behind the left, not
+-                    // half: the VST's two pitch tracks correlate at -0.2 to -0.6
+-                    // across depths and rates, a pure counter-sweep would sit
+-                    // at -1 and coincide with the left twice per cycle.
+-                    const float tl = (ms + swing * fast_sin(ph)) * 0.001f * sr_;
+-                    const float tr = (ms + swing * fast_sin(ph + 0.3f)) * 0.001f * sr_;
+-                    if (!primed_) { dl_[v] = tl; dr_[v] = tr; }
+-                    sl_[v] = (tl - dl_[v]) * (1.0f / kStride);
+-                    sr_step_[v] = (tr - dr_[v]) * (1.0f / kStride);
++        // fm1-d50: the delays are worked out every kStride samples and interpolated in between: the sweep moves by about a
++        // tenth of a sample per sample at the fastest, so the line is within 1e-3 sample of the sweep.
++        if (stride_ == 0) {
++            if (d != sw_d_ || spec_.type != sw_t_) {   // fm1-d50: the swings once per depth or type change, not per stride
++                sw_d_ = d;
++                sw_t_ = spec_.type;
++                const float x8 = d * 8.0f;
++                const int i = x8 >= 7.0f ? 7 : static_cast<int>(x8);
++                const float table = kChorus1Swing[i] + (kChorus1Swing[i + 1] - kChorus1Swing[i]) * (x8 - static_cast<float>(i));
++                // fm1-d50: types 2-5, 7, 8 sweep nothing up to a per-type depth (the ROM's offset at 0xB966, VC-1 and VST alike),
++                // then grow linearly per step; a sweep wider than its tap's distance to the floor rides up from the floor.
++                const float dd = t.d_off > 0.0f ? t.d_gain * 0.01f * (d * 100.0f > t.d_off ? d * 100.0f - t.d_off : 0.0f) : d;
++                for (int k = 0; k < t.taps; ++k) {
++                    sw_ms_[k] = t.tap[k].swing < 0.0f ? table : t.tap[k].swing * dd;
++                    ctr_ms_[k] = sw_ms_[k] > t.tap[k].ms - t.min_ms ? t.min_ms + sw_ms_[k] : t.tap[k].ms;
+                 }
+-                primed_ = true;
+-                stride_ = kStride;
+-            }
+-            --stride_;
+-            for (int v = 0; v < t.voices; ++v) {
+-                dl_[v] += sl_[v];
+-                dr_[v] += sr_step_[v];
+-                wl += read(dl_[v]);
+-                wr += read(dr_[v]);
+-            }
+-            if (t.voices == 2) { wl *= 0.5f; wr *= 0.5f; }   // fm1-d50: voices is 1 or 2 here; no divide
++                am_m_ = t.am_m0 + t.am_md * d;
++                if (am_m_ > 1.0f) am_m_ = 1.0f;
++            }
++            const float ahead = phase_ + kStride * inc_;
++            const float ms_sr = 0.001f * sr_;
++            const float lfo0 = t.tri ? tri(ahead) : fast_sin(ahead);
++            const float lfo1 = t.tri ? tri(ahead + 0.5f) : fast_sin(ahead + 0.5f);
++            for (int k = 0; k < t.taps; ++k) {
++                const ChorusTap& c = t.tap[k];
++                float ms = ctr_ms_[k] + sw_ms_[k] * (c.turn ? lfo1 : lfo0);
++                if (ms < t.min_ms) ms = t.min_ms;
++                const float at = ms * ms_sr;
++                if (!primed_) dl_[k] = at;
++                step_[k] = (at - dl_[k]) * (1.0f / kStride);
++            }
++            primed_ = true;
++            stride_ = kStride;
+         }
+-        if (t.tremolo) {
+-            // Counter-phased amplitude modulation at twice the LFO rate
+-            // (VST type 6: 2.65 Hz at panel rate 50 against 1.26 Hz of
+-            // pitch sweep on type 1), about 14 dB deep at panel depth 50.
+-            const float m = d * 1.6f > 1.0f ? 1.0f : d * 1.6f;
+-            if (tstride_ == 0) { sq_ = fast_sin(2.0f * phase_); tstride_ = kStride; }
++        --stride_;
++        float w[2] = {0.0f, 0.0f}, fbv = 0.0f;
++        for (int k = 0; k < t.taps; ++k) {
++            dl_[k] += step_[k];
++            const float v = read(dl_[k]);
++            w[t.tap[k].side] += t.tap[k].g * v;
++            if (k == t.loop_tap) fbv = v;
++        }
++        if (t.fb != 0.0f && t.loop_tap < 0) fbv = read(t.loop_ms * 0.001f * sr_);
++        float wl = w[0], wr = w[1];
++        if (t.am_off >= 0.0f) {
++            // fm1-d50: the VST's tremolo (types 6 and 7): the two sides in counter-phase (envelope correlation -1.00), on its
++            // own rate (am_off) beside the sweep's, its depth from am_m0 at panel depth 0.
++            if (tstride_ == 0) { sq_ = fast_sin(am_phase_); tstride_ = kStride; }
+             --tstride_;
+-            const float sq = sq_;
+-            wl *= 1.0f - m * 0.5f * (1.0f + sq);
+-            wr *= 1.0f - m * 0.5f * (1.0f - sq);
++            wl *= 1.0f + am_m_ * sq_;
++            wr *= 1.0f - am_m_ * sq_;
++            am_phase_ += am_inc_;
++            if (am_phase_ >= 1.0f) am_phase_ -= 1.0f;
+         }
+ 
+-        buf_[write_] = x + wl * t.feedback;
++        buf_[write_] = x + fbv * t.fb;
+         if (++write_ >= kMaxDelay) write_ = 0;
+ 
+         phase_ += inc_;
+@@ -322,21 +401,29 @@
+     }
+ 
+ private:
+-    // fm1-d50 (issue #103): the balance's dry and wet gains in the reverb's crossfade -- the wet full from 50 up, the dry full up to
+-    // 50 -- scaled to the power of the plain fade (1 - b, b), so the level stays where it was and only the wet's share moves. The
+-    // plain fade left 38 factory patches on Chorus 1 narrower than Synthmania's real D-50 demos, the more so the lower the balance
+-    // (-2.1 dB side to mid at balance 10-34, -1.4 at 35-59, -0.1 at 60-100); with this, -0.6 / -0.7 / -0.3. Balance 0 and 100 are
+-    // as before. D5_CHORUS_PLAIN_FADE restores the plain fade.
++    void set_rates() {
++        const ChorusType& t = kChorusTypes[clamp_index(spec_.type, 8)];
++        inc_ = step_hz(spec_.rate, t.rate_off) / sr_;
++        am_inc_ = t.am_off >= 0.0f ? step_hz(spec_.rate, t.am_off) / sr_ : 0.0f;
++        sw_t_ = -1;   // the swings and the tremolo depth again
++    }
++    // fm1-d50 (issue #103) had the reverb's crossfade here, scaled to the plain fade's power, from Synthmania's real D-50 demos (38
++    // factory patches on Chorus 1 were narrower than those with the plain fade); the VST's law below keeps that wet share (its
++    // dry-to-wet ratio is within 1 dB of it) and adds the VST's level. D5_CHORUS_PLAIN_FADE restores the plain fade.
+     void mix_gains() {
+         const float b = clamp01(spec_.balance);
+ #ifdef D5_CHORUS_PLAIN_FADE
+         dry_g_ = 1.0f - b;
+         wet_g_ = b;
+ #else
+-        const float w = b < 0.5f ? 2.0f * b : 1.0f, d = b > 0.5f ? 2.0f * (1.0f - b) : 1.0f;
+-        const float k = std::pow(((1.0f - b) * (1.0f - b) + b * b) / (w * w + d * d), 0.5f);
+-        dry_g_ = d * k;
+-        wet_g_ = w * k;
++        // fm1-d50: Roland's D-50 VST (Chorus 1, one tone; the balance-50 render is 0.80 dry + 0.80 wet-only to -55 dB, and the
++        // dry and wet taps of balance 10 and 25 against the dry read 0.96 / 0.17 and 0.90 / 0.43): the wet rises 1.6 x balance to
++        // 0.8 at 50 while the dry falls to 0.8, and the upper half mirrors it. Width as the VST's at 25 / 50 / 75 (side to mid
++        // -9.4 / -3.2 / +1.0 dB VST, -8.4 / -3.1 / +0.9 here); the level at 50 now 1 dB above 25 and 75, as there.
++        const float lo = b < 0.5f ? b : 1.0f - b;
++        const float near = 1.0f - 0.4f * lo, far = 1.6f * lo;
++        dry_g_ = b < 0.5f ? near : far;
++        wet_g_ = b < 0.5f ? far : near;
+ #endif
+     }
+     float dry_g_ = 0.5f, wet_g_ = 0.5f;
+@@ -344,6 +431,12 @@
+     static constexpr float kPi = 3.14159265358979323846f;
+     D5_INL static float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+     D5_INL static int clamp_index(int v, int n) { return v < 0 ? 0 : (v >= n ? n - 1 : v); }
++    // a triangle of period 1 in phase, -1..1, peaks where the sine peaks
++    D5_INL static float tri(float ph) {
++        ph -= static_cast<float>(static_cast<int>(ph));
++        if (ph < 0.0f) ph += 1.0f;
++        return ph < 0.25f ? 4.0f * ph : (ph < 0.75f ? 2.0f - 4.0f * ph : 4.0f * ph - 4.0f);
++    }
+ 
+     D5_INL float read(float delay_samples) const {
+         if (delay_samples < 1.0f) delay_samples = 1.0f;
+@@ -364,12 +457,14 @@
+     static constexpr int kStride = 4;
+     bool primed_ = false;
+     int stride_ = 0, tstride_ = 0;
+-    float sq_ = 0.0f;
+-    float dl_[2] = {0, 0}, dr_[2] = {0, 0}, sl_[2] = {0, 0}, sr_step_[2] = {0, 0};
++    float sq_ = 0.0f, am_m_ = 0.0f;
++    float sw_d_ = -1.0f, sw_ms_[4] = {0, 0, 0, 0}, ctr_ms_[4] = {0, 0, 0, 0};
++    int sw_t_ = -1;
++    float dl_[4] = {0, 0, 0, 0}, step_[4] = {0, 0, 0, 0};
+     ChorusSpec spec_{};
+     float sr_ = 32000.0f;
+-    float phase_ = 0.0f;
+-    float inc_ = 0.0f;
++    float phase_ = 0.0f, am_phase_ = 0.0f;
++    float inc_ = 0.0f, am_inc_ = 0.0f;
+     float buf_[kMaxDelay] = {};
+     int write_ = 0;
+ };
+@@ -384,23 +479,42 @@
+ // tail 0.8 to 2.6 s after the note -- the same metric on both sides; an
+ // energy-decay fit from the first 100 ms reads 30 % shorter on this
+ // core: Small Hall 1.6 s, Medium Hall 2.9, Large Hall 3.2, Chapel 6.4,
+-// Medium Large Room 2.0, Large Room 2.1 (its sides inverted, correlation
+-// -0.95); the VST's tail decays alike in every band; the short rooms and the
++// Medium Large Room 2.0, Large Room 2.1 (fm1-d50: its sides read inverted,
++// -0.95, only while the parameters glided; settled, 0.00); the VST's tail decays alike in every band; the short rooms and the
+ // gates hide under the source's own 55 dB/s release there, so they only
+-// carry an upper bound of about a second. The delays showed the direct
+-// copy on the right and the delayed tap on the left, at 0.35..0.5 of it,
+-// Delay 248 with the left side inverted; the feedback follows the measured
+-// tails (2.7 s at 248 ms, 2.4 s at 252 ms). The Boss loop is stable only
++// carry an upper bound of about a second. The delay types (mode 3) are
++// fm1-d50's reading of the VST with its lines flushed (a short burst, one
++// echo at a time by matched filter): no direct copy on either side, every
++// echo in phase with the dry, the first one at the dry's level at balance
++// 100; tap positions, repeats and gains in the rows. The Boss loop is stable only
+ // below fb 0.625 (DC loop gain fb/(1 - 0.375)); the wet column holds the
+ // steady-state level of the wet part near -3 dB re the send at balance 1,
+ // the delays' right side included.
++// fm1-d50: the reverse gates' convolution (Reverb::process): K scales the convolved send energy against the hall's output
++// energy, FLOOR adds that much of a model of the hall's energy (the send's, decaying LAM per 4 ms bin, about a 2 s tail) to
++// the measured one so the first bins, before the hall answers, are not lifted; GMAX bounds the gain. Fitted on Roland's
++// D-50 VST, a 150 ms burst into 26 / 27 (suite reverb, ir 18.97 / 23.75 -> 1.88 / 2.69). Then FLOOR 0.01 -> 0.02 and GMAX 8 -> 2.5
++// for held notes, which the burst fit left 2.5 / 1.9 dB loud on average (t/rvnote.py, five notes, cutoff 40 / 70): now 2.0 / 1.4,
++// the bursts' ir 2.07 / 2.75 -> 2.07 / 2.41 (GMAX 1.2 or FLOOR 0.04 take more off the held notes and break the bursts).
++#ifndef D5_REV_CONV_GMAX
++#define D5_REV_CONV_GMAX 2.5f
++#endif
++#ifndef D5_REV_CONV_LAM
++#define D5_REV_CONV_LAM 0.9727f
++#endif
++#ifndef D5_REV_CONV_FLOOR
++#define D5_REV_CONV_FLOOR 0.02f
++#endif
++#ifndef D5_REV_CONV_K
++#define D5_REV_CONV_K 0.085f
++#endif
+ struct ReverbType {
+     int mode;               // 0 room, 1 hall, 2 plate, 3 tapped delay
+     int time;               // Boss feedback index 0..7 (modes 0..2)
+     float wet;              // steady-state level normalization
+-    float tap_l_ms;         // mode 3: echo positions
+-    float tap_r_ms;
+-    float fb;               // mode 3: feedback of the trailing echo
++    float tap_l_ms;         // mode 3: the left tap and the loop length; cross: the left line's length
++    float tap_r_ms;         // mode 3: the right tap of the same line; cross: the right line's length
++    float fb;               // mode 3: the loop's feedback; cross: the gain from the left line back into the right
+     float gate_ms;          // >0: wet is cut this long after the note starts
+     float reverse_ms;       // >0: wet rises over this window, then cuts
+     float fb_ov;            // >0, modes 0..2: fine feedback override. The Boss
+@@ -408,51 +522,68 @@
+                             // decay anchors (measured tail dB/s of the
+                             // reference recordings) land between them, so
+                             // these interpolate while keeping the geometry.
+-    float echo = 1.0f;      // mode 3: gain of the left (delayed) tap, sign =
+-                            // its polarity; the right tap is the direct copy
++    float echo = 1.0f;      // mode 3: gain of the left tap (cross: of the
++                            // left line's echoes); the right side is at 1
+     float pol_r = 1.0f;     // polarity of the right wet side (-1 inverts)
+-    bool cross = false;     // fm1-d50 (#9): mode 3, a ping-pong: the echoes go left, right, left .. (a recording of a real D-50's
+-                            // Cross Delay bounces between the sides); tap_l_ms the left line, tap_r_ms the right (0: as the left)
++    bool cross = false;     // fm1-d50 (#9): mode 3, a ping-pong: the echoes go right, left, right .. (VST; a recording of a real
++                            // D-50's Cross Delay bounces between the sides); tap_l_ms the left line, tap_r_ms the right (0: as the left)
+     float pre_ms = 0.0f;    // fm1-d50 (#9): modes 0..2, the pre-delay: the send reaches the room this long after the note (0: none, no
+                             // cost). At most about 54 ms at 32 kHz (the free words of the first pool segment). Nothing is measured yet:
+                             // all types are 0 until a reference gives the first reflection's time. The gates follow the undelayed send.
+     float damp = 1.0f;      // fm1-d50 (#9): modes 0..2, the damping of the three tail loops: the Boss chip's filter coefficient times
+                             // this (1 = the chip's; above 1 darker, below 1 brighter). Kept where each loop's feedback stays stable.
+-};
+-
+-inline constexpr ReverbType kReverbTypes[32] = {
+-    {1, 1, 1.23f,   0,   0, 0.0f,   0.0f,   0.0f, 0.3550f}, //  1 Small Hall   (VST late tail 1.6 s)
+-    {1, 6, 0.85f,   0,   0, 0.0f,   0.0f,   0.0f, 0.4680f}, //  2 Medium Hall  (VST late tail 2.9 s)
+-    {1, 5, 0.89f,   0,   0, 0.0f,   0.0f,   0.0f, 0.4830f}, //  3 Large Hall   (VST late tail 3.2 s)
+-    {1, 5, 0.95f,   0,   0, 0.0f,   0.0f,   0.0f, 0.5620f}, //  4 Chapel       (VST late tail 6.4 s)
+-    {0, 0, 1.26f,   0,   0, 0.0f,   0.0f,   0.0f, 0.0000f}, //  5 Box
+-    {2, 2, 1.02f,   0,   0, 0.0f,   0.0f,   0.0f, 0.0000f}, //  6 Small Metal Room (plate ring)
+-    {0, 1, 1.20f,   0,   0, 0.0f,   0.0f,   0.0f, 0.0000f}, //  7 Small Room   (T60 0.9)
+-    {0, 3, 1.00f,   0,   0, 0.0f,   0.0f,   0.0f, 0.3000f}, //  8 Medium Room  (VST: under the 55 dB/s source; 1.0 s)
+-    {1, 2, 1.15f,   0,   0, 0.0f,   0.0f,   0.0f, 0.4000f}, //  9 Medium Large Room (VST late tail 2.0 s)
+-    {0, 3, 0.92f,   0,   0, 0.0f,   0.0f,   0.0f, 0.4450f, 1.0f, -1.0f}, // 10 Large Room (VST late tail 2.1 s, sides inverted, corr -0.95)
+-    {3, 0, 1.20f, 102,   0, 0.50f,  0.0f,   0.0f, 0.0000f, -0.5f}, // 11 Single Delay (102 ms; as 20)
+-    {3, 0, 1.20f, 180,   0, 0.30f,  0.0f,   0.0f, 0.0000f,  0.35f, 1.0f, true}, // 12 Cross Delay (180 ms; VST: right direct, left 180, tail under the source)
+-    {3, 0, 1.20f, 224,   0, 0.40f,  0.0f,   0.0f, 0.0000f,  0.40f, 1.0f, true}, // 13 Cross Delay (224 ms; as 23)
+-    {3, 0, 1.20f, 148, 256, 0.40f,  0.0f,   0.0f, 0.0000f,  0.40f, 1.0f, true}, // 14 Cross Delay (148 ms; as 23)
+-    {1, 3, 1.05f,   0,   0, 0.0f, 200.0f,   0.0f, 0.0000f}, // 15 Short Gate (200 ms)
+-    {1, 3, 1.05f,   0,   0, 0.0f, 480.0f,   0.0f, 0.0000f}, // 16 Long Gate (480 ms)
+-    {1, 5, 0.89f,   0,   0, 0.0f,   0.0f,   0.0f, 0.5000f, 1.0f, 1.0f, false, 0.0f, 0.85f}, // 17 Bright Hall (2.7 s, easier damping x0.85)
+-    {1, 6, 0.80f,   0,   0, 0.0f,   0.0f,   0.0f, 0.4600f, 1.0f, 1.0f, false, 0.0f, 1.25f}, // 18 Large Cave (dark: loop damping x1.25, T60 4.4; fb < 0.53 or it rings)
+-    {2, 5, 0.77f,   0,   0, 0.0f,   0.0f,   0.0f, 0.0000f}, // 19 Steel Pan (plate, metallic)
+-    {3, 0, 1.20f, 248,   0, 0.53f,  0.0f,   0.0f, 0.0000f, -0.5f}, // 20 Delay (248 ms; VST: right direct, left inverted, T60 2.7)
+-    {3, 0, 1.20f, 338,   0, 0.53f,  0.0f,   0.0f, 0.0000f, -0.5f}, // 21 Delay (338 ms; as 20)
+-    {3, 0, 1.20f, 157,   0, 0.40f,  0.0f,   0.0f, 0.0000f,  0.40f, 1.0f, true}, // 22 Cross Delay (157 ms; as 23)
+-    {3, 0, 1.20f, 252,   0, 0.48f,  0.0f,   0.0f, 0.0000f,  0.45f, 1.0f, true}, // 23 Cross Delay (252 ms; VST: right direct, left 252 in phase, T60 2.4)
+-    {3, 0, 1.20f, 274, 137, 0.40f,  0.0f,   0.0f, 0.0000f,  0.40f, 1.0f, true}, // 24 Cross Delay (274 ms; as 23)
+-    {1, 4, 0.98f,   0,   0, 0.0f, 300.0f,   0.0f, 0.0000f}, // 25 Gate Reverb
+-    {1, 4, 0.98f,   0,   0, 0.0f,   0.0f, 360.0f, 0.0000f}, // 26 Reverse Gate (360 ms)
+-    {1, 4, 0.98f,   0,   0, 0.0f,   0.0f, 480.0f, 0.0000f}, // 27 Reverse Gate (480 ms)
+-    {3, 0, 1.20f,  80,   0, 0.00f,  0.0f,   0.0f, 0.0000f,  0.50f}, // 28 Slap Back (short)
+-    {3, 0, 1.20f, 160,   0, 0.00f,  0.0f,   0.0f, 0.0000f,  0.50f}, // 29 Slap Back (mid)
+-    {3, 0, 1.20f, 240,   0, 0.00f,  0.0f,   0.0f, 0.0000f,  0.50f}, // 30 Slap Back (long)
+-    {1, 7, 0.65f,   0,   0, 0.0f,   0.0f,   0.0f, 0.0000f}, // 31 Twisted Space (T60 ~14 s)
+-    {1, 6, 0.84f,   0,   0, 0.0f,   0.0f,   0.0f, 0.5600f}, // 32 Space (6.2 s)
++    float onset_ms = -1.0f; // fm1-d50: modes 0..2, the first arrival of the wet (VST: 5 ms bins of the impulse response): the room's
++                            // entrance is tapped there instead of at its end (22 ms room, 30 ms hall); < 0: the end
++    float early = 1.0f;     // fm1-d50: modes 0..2, the early part's gain over kEarlyMix
++    bool cluster = false;   // fm1-d50: mode 3, a diffuse cluster instead of an echo (the VST's slap backs): the send tap_l_ms late
++                            // through two allpasses into a 37 ms loop at fb, read at two taps a side; plus one early
++                            // reflection a side at er_l_ms / er_r_ms, echo times the send
++    float er_l_ms = 0.0f;
++    float er_r_ms = 0.0f;
++    float fade_db = 0.0f;   // fm1-d50: gates and reverse gates, the wet's fall in dB per 100 ms once the gate closes (VST); 0: the 5 ms cut
++    float size = 1.0f;      // fm1-d50: modes 0..2, the allpasses, the three tail loops and their output taps scaled to this share
++                            // of the Boss geometry (the small rooms: the VST's energy peaks 20-40 ms, the full allpasses put it at 60)
++};
++
++#ifndef D5_REVERB_TABLE_CONST
++#define D5_REVERB_TABLE_CONST constexpr   // host fitting builds define it empty and patch rows at run time
++#endif
++inline D5_REVERB_TABLE_CONST ReverbType kReverbTypes[32] = {
++    {1, 1, 1.462f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.4176f, 1.00f, 1.00f, false, 0.00f, 0.89f, 12.00f, 0.37f, false, 0.00f, 0.00f, 0.00f, 0.938f}, //  1 Small Hall   (VST late tail 1.6 s)
++    {1, 6, 1.30f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.480f, 1.00f, 1.00f, false, 0.00f, 1.00f, 7.00f, 0.74f, false, 0.00f, 0.00f, 0.00f}, //  2 Medium Hall  (VST late tail 2.9 s)
++    {1, 5, 0.951f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.4956f, 1.00f, 1.00f, false, 0.00f, 1.05f, 7.00f, 0.77f, false, 0.00f, 0.00f, 0.00f, 0.986f}, //  3 Large Hall   (VST late tail 3.2 s)
++    {1, 5, 0.95f, 0, 0, 0.0f, 0.0f, 0.0f, 0.568f, 1.0f, 1.0f, false, 0.0f, 1.0f, 12.0f, 0.69f}, //  4 Chapel       (VST late tail 6.4 s)
++    {0, 0, 0.774f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.2691f, 1.00f, 1.00f, false, 0.00f, 1.01f, 11.00f, 2.31f, false, 0.00f, 0.00f, 0.00f, 0.563f}, //  5 Box (geometry x0.575: VST energy peaks 20-40 ms)
++    {2, 2, 0.440f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.5944f, 1.00f, 1.00f, false, 0.00f, 1.16f, 3.00f, 1.91f, false, 0.00f, 0.00f, 0.00f, 0.470f}, //  6 Small Metal Room (plate ring, geometry x0.56)
++    {0, 1, 0.331f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.4386f, 1.00f, 1.00f, false, 0.00f, 0.91f, 16.00f, 4.26f, false, 0.00f, 0.00f, 0.00f, 0.597f}, //  7 Small Room   (T60 0.9, geometry x0.66)
++    {0, 3, 0.926f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.3413f, 1.00f, 1.00f, false, 0.00f, 1.06f, 14.00f, 1.38f, false, 0.00f, 0.00f, 0.00f, 0.989f}, //  8 Medium Room  (VST: under the 55 dB/s source; 1.0 s)
++    {1, 2, 0.579f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.4650f, 1.00f, 1.00f, false, 0.00f, 0.83f, 7.00f, 1.42f, false, 0.00f, 0.00f, 0.00f, 1.000f}, //  9 Medium Large Room (VST late tail 2.0 s)
++    {0, 3, 1.180f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.4375f, 1.00f, 1.00f, false, 0.00f, 1.07f, 7.00f, 0.32f, false, 0.00f, 0.00f, 0.00f, 0.966f}, // 10 Large Room (VST late tail 2.1 s; L/R correlation 0.00 with settled parameters)
++    {3, 0, 1.00f, 113.7f, 112.6f, 0.027f, 0.0f, 0.0f, 0.0000f, 1.00f}, // 11 Single Delay (VST: left 113.7, right 112.6; the repeats 31 dB down each)
++    {3, 0, 1.00f, 179.9f, 180.1f, 0.09f, 0.0f, 0.0f, 0.0000f, 0.30f, 1.0f, true}, // 12 Cross Delay (VST: R 180.1, L 360.0 x0.30, R 540 x0.09)
++    {3, 0, 1.00f, 225.0f, 225.1f, 0.13f, 0.0f, 0.0f, 0.0000f, 0.36f, 1.0f, true}, // 13 Cross Delay (VST: R 225.1, L 450.1 x0.36, R 675 x0.13)
++    {3, 0, 1.00f, 297.0f, 148.6f, 0.19f, 0.0f, 0.0f, 0.0000f, 0.75f, 1.0f, true}, // 14 Cross Delay (VST: R 148.6, L 445.6 x0.75, R 594 x0.19)
++    {1, 6, 1.70f, 0.00f, 0.00f, 0.0f, 150.0f, 0.0f, 0.5500f, 1.0f, 1.0f, false, 0.0f, 0.98f, 22.0f, 1.51f, false, 0.0f, 0.0f, 30.0f, 0.983f}, // 15 Short Gate (VST: flat to 170 ms, then 35 dB / 100 ms; 30 here meets its RT60 better. fb_ov 0.61 rang up: a held C3 climbed 11 dB over 2.5 s)
++    {1, 6, 2.40f, 0.00f, 0.00f, 0.0f, 360.0f, 0.0f, 0.5500f, 1.0f, 1.0f, false, 0.0f, 1.08f, 45.0f, 0.41f, false, 0.0f, 0.0f, 16.0f, 0.978f}, // 16 Long Gate (VST: flat to 400 ms, then 17.5 dB / 100 ms)
++    {1, 5, 0.670f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.6141f, 1.00f, 1.00f, false, 0.00f, 0.76f, 22.00f, 0.64f, false, 0.00f, 0.00f, 0.00f, 0.997f}, // 17 Bright Hall (2.7 s, easier damping x0.85)
++    {1, 6, 0.496f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.4334f, 1.00f, 1.00f, false, 0.00f, 1.22f, 3.00f, 1.96f, false, 0.00f, 0.00f, 0.00f, 0.983f}, // 18 Large Cave (dark: loop damping x1.25, T60 4.4; fb < 0.53 or it rings)
++    {2, 5, 0.261f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.4984f, 1.00f, 1.00f, false, 0.00f, 1.18f, -1.00f, 4.29f, false, 0.00f, 0.00f, 0.00f, 0.918f}, // 19 Steel Pan (plate, metallic)
++    {3, 0, 1.00f, 248.0f, 11.34f, 0.50f, 0.0f, 0.0f, 0.0000f, 0.50f}, // 20 Delay (VST: L 248.5 x0.5 and repeats x0.5; R 11.34 x1 then the same: the tail R vs L cross-correlation peaks at 11.34 ms)
++    {3, 0, 1.00f, 343.2f, 337.6f, 0.31f, 0.0f, 0.0f, 0.0000f, 1.00f}, // 21 Delay (VST: L 343.2, R 337.6, repeats x0.31)
++    {3, 0, 1.00f, 157.5f, 156.6f, 0.13f, 0.0f, 0.0f, 0.0000f, 0.36f, 1.0f, true}, // 22 Cross Delay (VST: R 156.6, L 314.1 x0.36, R 472 x0.13)
++    {3, 0, 1.00f, 253.1f, 253.2f, 0.19f, 0.0f, 0.0f, 0.0000f, 0.44f, 1.0f, true}, // 23 Cross Delay (VST: R 253.2, L 506.3 x0.44, R 760 x0.19)
++    {3, 0, 1.00f, 137.2f, 274.6f, 0.42f, 0.0f, 0.0f, 0.0000f, 0.89f, 1.0f, true}, // 24 Cross Delay (VST: R 274.6, L 411.8 x0.89, R 686 x0.42)
++    {1, 6, 2.090f, 0.00f, 0.00f, 0.0f, 260.0f, 0.0f, 0.6381f, 1.0f, 1.0f, false, 0.0f, 0.74f, 37.0f, 1.00f, false, 0.0f, 0.0f, 27.0f, 0.999f}, // 25 Gate Reverb (VST: flat to 300 ms, then 27 dB / 100 ms)
++    {1, 6, 2.03f, 0, 0, 0.0f, 0.0f, 320.0f, 0.0000f, 1.0f, 1.0f, false, 0.0f, 1.0f, 22.0f, 1.0f, false, 0.0f, 0.0f, 17.0f}, // 26 Reverse Gate (VST: -38 dB to 0 over 320 ms, then 17 dB / 100 ms)
++    {1, 6, 2.46f, 0, 0, 0.0f, 0.0f, 440.0f, 0.0000f, 1.0f, 1.0f, false, 0.0f, 1.0f, 22.0f, 1.0f, false, 0.0f, 0.0f, 17.0f}, // 27 Reverse Gate (VST: -38 dB to 0 over 400 ms, then 17 dB / 100 ms; as a convolution kernel 440 ms fits best)
++    // 28-30 Slap Back (fm1-d50, VST: no single echo but a diffuse cluster that starts 170 / 160 / 150 ms after the note, peaks 50 /
++    // 20 / 50 ms later and falls 20 / 11 / 4 dB per 100 ms, L/R correlation 0.00, its energy within 2 dB of the dry's; one or two
++    // reflections 6..28 ms first, 6..15 dB under the cluster's peak)
++    {3, 0, 1.00f, 170,   0, 0.45f,  0.0f,   0.0f, 0.0000f,  0.081f, 1.0f, false, 0.0f, 1.0f, -1.0f, 1.0f, true,  2.0f,  3.0f}, // 28 Slap Back (short; wet 1.00 / fb 0.45: held note -4.2 -> 0.0 dB, RT60 0.40 -> 0.33 s, VST 0.26)
++    {3, 0, 0.64f, 160,   0, 0.66f,  0.0f,   0.0f, 0.0000f,  0.27f, 1.0f, false, 0.0f, 1.0f, -1.0f, 1.0f, true,  7.1f,  6.3f}, // 29 Slap Back (mid)
++    {3, 0, 0.50f, 150,   0, 0.84f,  0.0f,   0.0f, 0.0000f,  0.38f, 1.0f, false, 0.0f, 1.0f, -1.0f, 1.0f, true, 11.8f, 10.5f}, // 30 Slap Back (long)
++    {1, 7, 0.92f, 0.00f, 0.00f, 0.0f, 0.0f, 0.0f, 0.562f, 1.00f, 1.00f, false, 0.00f, 0.98f, -1.00f, 1.68f, false, 0.00f, 0.00f, 0.00f, 0.999f}, // 31 Twisted Space (T60 ~14 s)
++    {1, 6, 0.38f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.6522f, 1.00f, 1.00f, false, 0.00f, 1.02f, 21.00f, 2.21f, false, 0.00f, 0.00f, 0.00f, 0.901f}, // 32 Space (6.2 s)
+ };
+ 
+ #ifdef D5_REVERB_TABLE_EXPERIMENT
+@@ -483,7 +614,9 @@
+ using ReverbSample = int16_t;
+ inline float reverb_load(ReverbSample s) { return static_cast<float>(s) * (1.0f / D5_REVERB_SCALE); }
+ inline ReverbSample reverb_store(float v) {
+-    const float x = v * D5_REVERB_SCALE + (v < 0.0f ? -0.5f : 0.5f);
++    // fm1-d50: truncated toward zero, not rounded: rounding let the comb loops hold a limit cycle at -74 dBFS for ever after a note
++    // (Box, a short burst: the VST silent after 0.5 s, this flat), which also kept the idle test below from ever stopping the reverb
++    const float x = v * D5_REVERB_SCALE;
+     return static_cast<ReverbSample>(x > 32767.0f ? 32767 : (x < -32767.0f ? -32767 : static_cast<int>(x)));
+ }
+ #else
+@@ -619,7 +752,8 @@
+     void configure(const ReverbSpec& spec, float sr, float pre_ms = -1.0f, float damp = -1.0f) {
+         spec_ = spec;
+         sr_ = sr;
+-        const ReverbType& t = kReverbTypes[clamp_index(spec.type, 32)];
++        const int row = clamp_index(spec.type, 32);
++        const ReverbType& t = kReverbTypes[row];
+         wet_ = t.wet;
+         echo_ = t.echo;
+         pol_r_ = t.pol_r;
+@@ -630,6 +764,21 @@
+         gain_ = 0.0f;
+         gate_ = static_cast<int>(t.gate_ms * 0.001f * sr);
+         reverse_ = static_cast<int>(t.reverse_ms * 0.001f * sr);
++        // fm1-d50: the gates' fall after the hold, and the reverse gates' rise (-38 dB to unity in dB steps over the window)
++        fade_k_ = t.fade_db > 0.0f ? std::pow(10.0f, -t.fade_db / 20.0f / (0.1f * sr)) : 0.0f;
++        rise_k_ = reverse_ > 0 ? std::pow(10.0f, 1.9f / static_cast<float>(reverse_)) : 1.0f;
++        peak_ = 0.0f;
++        rev_g_ = 0.0f;
++        // fm1-d50: the reverse gates' convolution (process): 4 ms bins, the window's rising weights and the fall per bin
++        rv_bin_ = static_cast<int>(0.004f * sr + 0.5f);
++        rv_nb_ = reverse_ > 0 ? static_cast<int>(t.reverse_ms / 4.0f + 0.5f) : 0;
++        if (rv_nb_ > kRvBins - 1) rv_nb_ = kRvBins - 1;
++        for (int k = 0; k < rv_nb_; ++k) rv_w_[k] = std::pow(10.0f, -3.8f * (1.0f - static_cast<float>(k) / rv_nb_));
++        rv_fall_ = std::pow(10.0f, -t.fade_db / 10.0f * 0.04f);
++        for (int k = 0; k < kRvBins; ++k) rv_ring_[k] = 0.0f;
++        rv_i_ = rv_n_ = 0;
++        rv_ex_ = rv_eh_ = rv_f_ = rv_h_ = rv_hm_ = rv_gt_ = 0.0f;
++        rv_gs_ = 1.0f / (0.004f * sr);
+         if (mode_ < 3) {
+             const BossMode& m = boss_mode(mode_);
+             // Panel types 17 and 18 (rows 16/17) tune the damping: the bright
+@@ -638,11 +787,12 @@
+             // cave's damping, and it rang at 140 Hz forever.)
+             // fm1-d50 (#9): those two factors are the table's `damp` now (the same values).
+             damp_ = damp >= 0.0f ? damp : t.damp;
+-            const float lpf = (spec.type == 16 ? 0x80 : m.lpf_amp) / 256.0f;
++            const float lpf = (row == 16 ? 0x80 : m.lpf_amp) / 256.0f;
+             const float scale = sr / 32000.0f;  // geometry is 32 kHz native
++            const float sz = t.size > 0.0f && t.size < 1.0f ? t.size : 1.0f;
+             for (int a = 0; a < 3; ++a) {
+-                ap_[a].bind(slot(1950 * a, 1950),
+-                            static_cast<int>(m.all_sizes[a] * scale));
++                const int n = static_cast<int>(m.all_sizes[a] * scale * sz);
++                ap_[a].bind(slot(1950 * a, 1950), n < 1 ? 1 : n);
+             }
+             entr_.bind(slot(5850, 1050), static_cast<int>(m.comb_sizes[0] * scale),
+                        m.filter[0] / 256.0f, lpf);
+@@ -651,7 +801,7 @@
+                 : m.feedback[t.time < 0 ? 0 : (t.time > 7 ? 7 : t.time)] / 256.0f;
+             for (int c = 0; c < 3; ++c) {
+                 comb_[c].bind(slot(6900 + 4600 * c, 4600),
+-                              static_cast<int>(m.comb_sizes[1 + c] * scale),
++                              static_cast<int>(m.comb_sizes[1 + c] * scale * sz),
+                               comb_filter(m.filter[1 + c], damp_, fb), fb);
+             }
+             // fm1-d50 (#9): the pre-delay line in the words the allpasses' slots leave free (after the third allpass, up to the entrance)
+@@ -659,7 +809,7 @@
+             float pre = pre_ms >= 0.0f ? pre_ms : t.pre_ms;
+ #ifdef D5_REVERB_TABLE_EXPERIMENT
+             if (pre_ms < 0.0f && pre == 0.0f) {
+-                pre = kExpPreMs[clamp_index(spec.type, 32)];
++                pre = kExpPreMs[row];
+ #ifdef D5_REVERB_TABLE_TOTAL_ONSET
+                 // the table's figure as the whole time to the first wet sample: the entrance delay (22 ms room, 30 ms hall, 3.7 ms plate)
+                 // is already in the model, so only what is more than that is added
+@@ -683,9 +833,25 @@
+             sr_scale_ = scale;
+             // fm1-d50: the tap positions, which process() computed from floats every sample
+             tap_entr_ = static_cast<int>(m.comb_sizes[0] * scale) - 1;
++            if (t.onset_ms >= 0.0f) {
++                const int on = static_cast<int>(t.onset_ms * 0.001f * sr);
++                tap_entr_ = on < 1 ? 1 : (on < tap_entr_ ? on : tap_entr_);
++            }
++            early_ = kEarlyMix * t.early;
++            // fm1-d50: the right side's early part, the left's before its last allpass, delayed 0.6 of that allpass
++            // (no lag of the left's impulse response): in the words after the second allpass, which nothing else uses
++            rdel_n_ = static_cast<int>(m.all_sizes[2] * scale * sz * 0.6f);
++            {
++                const int off = 1950 + static_cast<int>(m.all_sizes[1] * scale) + 2;
++                if (rdel_n_ > 3900 - off - 4) rdel_n_ = 3900 - off - 4;
++                rdel_.bind(slot(off, rdel_n_ + 2), rdel_n_ + 2);
++                rdel_.clear();
++            }
+             for (int k = 0; k < 3; ++k) {
+-                tap_ol_[k] = static_cast<int>(m.out_l[k] * scale) - 1;
+-                tap_or_[k] = static_cast<int>(m.out_r[k] * scale) - 1;
++                tap_ol_[k] = static_cast<int>(m.out_l[k] * scale * sz) - 1;
++                tap_or_[k] = static_cast<int>(m.out_r[k] * scale * sz) - 1;
++                if (tap_ol_[k] < 0) tap_ol_[k] = 0;
++                if (tap_or_[k] < 0) tap_or_[k] = 0;
+             }
+         } else {
+             // at(1) is the word just written: a 0 ms tap is the direct copy
+@@ -693,6 +859,22 @@
+             tap_r_ = static_cast<int>(t.tap_r_ms * 0.001f * sr) + 1;
+             tap_fb_ = t.fb;
+             cross_ = t.cross;
++            cluster_ = t.cluster;
++            if (cluster_) {
++                // the send line in the first segment, as long as the cluster's delay; the allpasses and the loop in the second
++                int need = tap_l_ + 2;
++                tap_line_.bind(slot(0, need), need);
++                tap_line_.clear();
++                er_l_ = static_cast<int>(t.er_l_ms * 0.001f * sr) + 1;
++                er_r_ = static_cast<int>(t.er_r_ms * 0.001f * sr) + 1;
++                const float sc = sr / 32000.0f;
++                cl_ap_[0].bind(slot(11500, 260), static_cast<int>(241 * sc));
++                cl_ap_[1].bind(slot(11800, 110), static_cast<int>(97 * sc));
++                cl_n_ = static_cast<int>(1184 * sc);
++                cl_line_.bind(slot(12000, cl_n_ + 2), cl_n_ + 2);
++                cl_line_.clear();
++                return;
++            }
+             cross_r_ = 0.0f;
+             if (cross_) {
+                 // two lines, one a side, each as long as its delay: the left in the first segment, the right in the second
+@@ -726,6 +908,7 @@
+             tap_line_.clear();
+         }
+     }
++
+ 
+ #ifdef D5_REVERB_EXTERNAL_POOL
+     // The pool as two segments: the first takes the allpasses, the entrance and the first comb (11 500 words) or the tap line, the second the other
+@@ -794,6 +977,7 @@
+             r = xr * dry_only;
+             return;
+         }
++        float wet_k = wet_, pol_r = pol_r_;
+         if (mode_ < 3) {
+             const BossMode& m = *boss_;
+             float xin = x;
+@@ -806,7 +990,12 @@
+             float link = entr_.out_at(tap_entr_);
+             link = ap_[0].process(link);
+             link = ap_[1].process(link);
+-            const float early_r = link;
++            // fm1-d50: the right early part is the left's input to its last allpass, delayed 0.6 of that allpass: no lag where the
++            // left's impulse response has a tap, so the two sides' early parts no longer correlate (VST: L/R correlation 0.00 .. 0.05 on
++            // every hall and room; before, 0.14 .. 0.37 here, the early parts sharing two of their three allpasses at lag 0)
++            rdel_.put(link);
++            rdel_.next();
++            const float early_r = rdel_.at(rdel_n_ + 1);
+             link = ap_[2].process(link);
+             const float out_l1 = comb_[0].out_at(tap_ol_[0]);
+             for (int c = 0; c < 3; ++c) comb_[c].process(link);
+@@ -821,32 +1010,49 @@
+             // input: after three allpasses on the left, two on the right.
+             wl = kTailMix * (1.5f * (out_l1 + comb_[1].out_at(tap_ol_[1] + 1))
+                              + comb_[2].out_at(tap_ol_[2] + 1))
+-               + kEarlyMix * link;
++               + early_ * link;
+             wr = kTailMix * (1.5f * (comb_[0].out_at(tap_or_[0] + 1)
+                                      + comb_[1].out_at(tap_or_[1] + 1))
+                              + comb_[2].out_at(tap_or_[2] + 1))
+-               + kEarlyMix * early_r;
+-            // A type with an inverted right side sends the same wet to both
+-            // outputs (the VST's Large Room: L/R correlation -0.95); the
+-            // chip's own tap pairs are decorrelated and would stay so.
+-            if (pol_r_ < 0.0f) wr = wl;
++               + early_ * early_r;
++        } else if (cluster_) {
++            const float xt = kTapSend * send;
++            tap_line_.put(xt);
++            tap_line_.next();
++            float d = cl_ap_[0].process(tap_line_.at(tap_l_));
++            d = cl_ap_[1].process(d);
++            const float loop = cl_line_.at(cl_n_);
++            cl_line_.put(d + tap_fb_ * loop);
++            cl_line_.next();
++            // two taps a side inside the loop, none shared and none at a lag the other side reads
++            wl = kClusterGain * (cl_line_.at(1 + cl_n_ * 29 / 100) - cl_line_.at(1 + cl_n_ * 83 / 100)) + echo_ * tap_line_.at(er_l_);
++            // fm1-d50: the right pair the other way round (11 % minus 47 %): the VST's slap backs read L/R correlation +0.43 / -0.01 /
++            // +0.31 on the suite's burst, this side's old order -0.43 / -0.52 / -0.46
++            wr = kClusterGain * (cl_line_.at(1 + cl_n_ * 11 / 100) - cl_line_.at(1 + cl_n_ * 47 / 100)) + echo_ * tap_line_.at(er_r_);
+         } else if (cross_) {
+             // fm1-d50 (#9): the ping-pong. The left line takes the send and the right line's echo, the right line the left's: the echoes
+             // come left (T), right (2T), left (3T) .., each one fb under the last; the right side also passes the send direct, as before.
+-            tap_line_.put(x + tap_fb_ * cross_r_);
++            // fm1-d50: as the VST measures every cross delay (a burst, its lines flushed): the right line takes the send and the left
++            // line's echo, the left line the right's output. Echoes come right (tap_r), left (tap_r + tap_l, x echo), right (x fb) ..;
++            // no direct copy on either side.
++            const float xt = kTapSend * send;
++            tap_line2_.put(xt + tap_fb_ * cross_r_);
++            tap_line2_.next();
++            const float ro = tap_line2_.at(tap_r_);
++            tap_line_.put(ro);
+             tap_line_.next();
+-            const float lo = tap_line_.at(tap_l_);
+-            tap_line2_.put(tap_fb_ * lo);
+-            tap_line2_.next();
+-            cross_r_ = tap_line2_.at(tap_r_);
+-            wl = echo_ * lo;
+-            wr = x + echo_ * cross_r_;
++            cross_r_ = tap_line_.at(tap_l_);     // the left line's echo (fed back to the right)
++            wl = echo_ * cross_r_;
++            wr = ro;
+         } else {
+             // Tapped delay: one line, two read positions, the left tap feeds
+             // back so cross delays alternate sides.
+             // fm1-d50: through reverb_store, as the other lines: with D5_REVERB_INT16 the plain assignment truncated the float to 0 and the
+             // delay types (11-14, 20-24, 28-30) were silent on the FM-1 (issue #9)
+-            tap_line_.put(x + tap_fb_ * tap_line_.at(tap_l_));
++            // fm1-d50: the loop is tap_l long; the right side reads its own tap of the same line (VST: Delay 338's right echoes sit
++            // 5.6 ms ahead of the left's, the width of that type; Delay 248's right side is the send 12.3 ms late, then the repeats).
++            const float xt = kTapSend * send;
++            tap_line_.put(xt + tap_fb_ * tap_line_.at(tap_l_));
+             tap_line_.next();
+             wl = echo_ * tap_line_.at(tap_l_);
+             wr = tap_line_.at(tap_r_);
+@@ -858,6 +1064,13 @@
+         // close, not a switch: the analog gate has a closing time, and a
+         // one-sample cut of a sounding tail reads as a pop.
+         float g = 1.0f;
++        if (gate_ > 0 || reverse_ > 0) {
++            // fm1-d50: the gates' two sides share part of their wet (VST impulse responses: L/R correlation 0.28 .. 0.39 on the five
++            // gate and reverse-gate types, 0.00 on every hall and room); each side takes this much of the other's
++            const float t = wl;
++            wl += kGateXmix * wr;
++            wr += kGateXmix * t;
++        }
+         if (gate_ > 0) {
+             // The gate follows the send, not the note: a gated reverb opens
+             // while its input is above the threshold and closes the gate
+@@ -869,25 +1082,72 @@
+             // rides through, and the release is cut 480 ms after it sinks
+             // under the threshold -- the tone after the key that the VST
+             // plays. Threshold and hold are PLAUSIBLE, not measured.
++            // fm1-d50: the hold starts when the send falls 30 dB under its recent peak (a 3 ms follower against a 1 s peak), not
++            // when it reaches -100 dBFS: an impulse into Short Gate kept the wet 440 ms here against the VST's 170 ms flat and
++            // 35 dB / 100 ms fall. After the hold the wet falls at the type's fade_db (the VST's), not in a 5 ms cut. A tone that
++            // swells and releases slowly (Intruder FX) stays within 30 dB of its peak and keeps the gate open, as before.
+             const float a = x < 0.0f ? -x : x;
+             follow_ = a > follow_ ? a : follow_ * kFollowDecay;
+-            if (follow_ > kGateThreshold) {
++            peak_ = follow_ > peak_ ? follow_ : peak_ * kPeakDecay;
++            if (follow_ > kGateThreshold && follow_ > 0.03f * peak_) {
+                 hold_ = gate_;
+             } else if (hold_ > 0) {
+                 --hold_;
+             }
+             const float step = 1.0f / (sr_ * 0.005f);   // 5 ms ramps
+-            const float target = hold_ > 0 ? 1.0f : 0.0f;
+-            gain_ += gain_ < target ? (target - gain_ < step ? target - gain_ : step)
+-                                    : (gain_ - target < step ? target - gain_ : -step);
++            if (hold_ > 0) {
++                gain_ += 1.0f - gain_ < step ? 1.0f - gain_ : step;
++            } else if (fade_k_ > 0.0f) {
++                gain_ = gain_ < 1e-5f ? 0.0f : gain_ * fade_k_;
++            } else {
++                gain_ -= gain_ < step ? gain_ : step;
++            }
+             g = gain_;
+         } else if (reverse_ > 0) {
+-            const int fade = static_cast<int>(sr_ * 0.005f);
+-            g = age_ < reverse_ ? static_cast<float>(age_) / reverse_
+-                : (age_ < reverse_ + fade
+-                       ? static_cast<float>(reverse_ + fade - age_) / fade
+-                       : 0.0f);
+-            ++age_;
++            if (fade_k_ > 0.0f) {
++                // fm1-d50: the VST's reverse gate rises from -38 dB to unity evenly in dB over the window, then falls at fade_db
++#ifndef D5_NO_REV_CONV
++                // fm1-d50: Roland's D-50 VST plays its reverse gates as an impulse response the send is convolved with (rising
++                // -38 dB to unity over the window, then falling at fade_db): a 150 ms burst into 26 / 27 peaks 340-420 ms and falls
++                // after window + burst, and a held note keeps a steady wet. Here the wet's energy is steered to that convolution,
++                // done on the send's energy in 4 ms bins: the gain is the square root of the convolved send energy over the
++                // hall's own (smoothed) output energy. A burst once peaked 100 ms early and 12 dB low with the gain timed from
++                // the note.
++                rv_ex_ += x * x;
++                rv_eh_ += wl * wl + wr * wr;
++                if (++rv_n_ >= rv_bin_) {
++                    rv_n_ = 0;
++                    rv_i_ = (rv_i_ + 1) & (kRvBins - 1);
++                    rv_ring_[rv_i_] = rv_ex_;
++                    float c = 0.0f;
++                    for (int k = 0; k < rv_nb_; ++k) c += rv_w_[k] * rv_ring_[(rv_i_ - k) & (kRvBins - 1)];
++                    rv_f_ = rv_f_ * rv_fall_ + rv_ring_[(rv_i_ - rv_nb_) & (kRvBins - 1)];
++                    c += rv_f_;
++                    rv_h_ += 0.25f * (rv_eh_ - rv_h_);
++                    rv_hm_ = rv_hm_ * D5_REV_CONV_LAM + rv_ex_;
++                    c *= D5_REV_CONV_K;
++                    // the square root through exp2 / log2: the FM-1's libm has no sqrtf (the link failed on it)
++                    const float q = c / (rv_h_ + D5_REV_CONV_FLOOR * rv_hm_ + c * (1.0f / (D5_REV_CONV_GMAX * D5_REV_CONV_GMAX)) + 1e-12f);
++                    const float gt = q > 1e-20f ? fast_exp2(0.5f * fast_log2(q)) : 0.0f;
++                    rv_gt_ = gt;
++                    rv_ex_ = rv_eh_ = 0.0f;
++                }
++                rev_g_ += rv_gs_ * (rv_gt_ - rev_g_);
++                g = rev_g_;
++#else
++                if (age_ == 0) rev_g_ = 0.0126f;
++                else if (age_ < reverse_) rev_g_ *= rise_k_;
++                else rev_g_ = rev_g_ < 1e-5f ? 0.0f : rev_g_ * fade_k_;
++                g = rev_g_;
++#endif
++            } else {
++                const int fade = static_cast<int>(sr_ * 0.005f);
++                g = age_ < reverse_ ? static_cast<float>(age_) / reverse_
++                    : (age_ < reverse_ + fade
++                           ? static_cast<float>(reverse_ + fade - age_) / fade
++                           : 0.0f);
++            }
++            if (age_ < 0x7FFFFFF) ++age_;
+         }
+ 
+         // The D-50's crossfade (EPROM page 2, the send rows at 0xB64C with
+@@ -897,16 +1157,26 @@
+         // at 25 re 50, dry -7 dB at 75 re 0, both flat on their other half.
+         // The old x^1.8 amount curve on a 1-b/b mix was 15 dB short of wet
+         // at 25 and 50 -- the bank's median balance is 40.
++        // fm1-d50: the wet keeps rising above 50, linearly to twice its level at 50. Measured on the VST with its delay lines flushed
++        // before each render (pedalboard's reset leaves the previous render in them, which is what read as a flat top half): the
++        // tail energy of a short burst rises +6.3 dB from 50 to 100 on Medium Hall (+6.0 on Delay 338), +3.7 dB 50 to 75, and the
++        // first echo of Delay 338 is 0.25 / 0.50 / 0.75 / 1.00 of the dry at 25 / 50 / 75 / 100. The dry half was right.
+         const float b = clamp01(spec_.balance);
+         const float dry = b > 0.5f ? 2.0f * (1.0f - b) : 1.0f;
+-        const float wet = b < 0.5f ? 2.0f * b : 1.0f;
+-        l = xl * dry + wl * wet * wet_ * g;
+-        r = xr * dry + pol_r_ * wr * wet * wet_ * g;
++        const float wet = 2.0f * b;
++        l = xl * dry + wl * wet * wet_k * g;
++        r = xr * dry + pol_r * wr * wet * wet_k * g;
+         if (send == 0.0f && (wl < 0.0f ? -wl : wl) + (wr < 0.0f ? -wr : wr) < 1e-5f) { if (idle_ < kIdleSamples) ++idle_; }
+         else idle_ = 0;
+     }
+ 
+ private:
++    // fm1-d50: the delay types' send, so that their first echo is the dry's level at balance 100 (half of it at 50), as on the VST
++    static constexpr float kTapSend = 0.5f;
++#ifndef D5_GATE_XMIX
++#define D5_GATE_XMIX 0.16f
++#endif
++    static constexpr float kGateXmix = D5_GATE_XMIX;
+     static constexpr int kPool = 21000;  // floats: 3x1950 allpass, 1050 entrance, 3x4600 combs (up to 20700), or 16.2k tap line
+ #ifndef D5_REV_EARLY
+ #define D5_REV_EARLY 2.2f
+@@ -936,10 +1206,17 @@
+     int gate_ = 0;
+     int reverse_ = 0;
+     int age_ = 0;
+-    // Gate follower state: rectified send with a 30 ms decay, the hold
++    // Gate follower state: rectified send with a 3 ms decay and its 1 s peak, the hold
+     // countdown, and the ramped gain.
+     static constexpr float kGateThreshold = 1e-5f;     // -100 dBFS on x: the VST's Long Gate cuts Intruder FX only at -106 dB, i.e. when the input is gone
+-    static constexpr float kFollowDecay = 0.99896f;    // exp(-1/(0.03*32000))
++    static constexpr float kFollowDecay = 0.98964f;    // exp(-1/(0.003*32000))
++    static constexpr float kPeakDecay = 0.99997f;      // exp(-1/(1.0*32000))
++    float peak_ = 0.0f, fade_k_ = 0.0f, rise_k_ = 1.0f, rev_g_ = 0.0f;
++    static constexpr int kRvBins = 128;   // fm1-d50: the reverse gates' send energy, 4 ms bins (512 ms)
++    float rv_ring_[kRvBins] = {};
++    float rv_w_[kRvBins] = {};
++    int rv_bin_ = 128, rv_nb_ = 0, rv_i_ = 0, rv_n_ = 0;
++    float rv_hm_ = 0.0f, rv_ex_ = 0.0f, rv_eh_ = 0.0f, rv_f_ = 0.0f, rv_h_ = 0.0f, rv_gt_ = 0.0f, rv_gs_ = 0.01f, rv_fall_ = 0.0f;
+     float follow_ = 0.0f;
+     int hold_ = 0;
+     float gain_ = 0.0f;
+@@ -955,6 +1232,9 @@
+ #endif
+     ReverbAllpass ap_[3];
+     ReverbLine pre_;                      // fm1-d50 (#9): the pre-delay's line
++    ReverbLine rdel_;                     // fm1-d50: the right early part's delay
++    int rdel_n_ = 0;
++    float early_ = 1.0f;
+     int pre_n_ = 0;                       // its delay in samples, 0: none
+     float damp_ = 1.0f;
+     ReverbEntrance entr_;
+@@ -963,7 +1243,12 @@
+     ReverbLine tap_line_;
+     ReverbLine tap_line2_;                // fm1-d50: the right line of a ping-pong (cross_)
+     bool cross_ = false;
+-    float cross_r_ = 0.0f;              // the right line's last echo, fed back to the left
++    bool cluster_ = false;              // fm1-d50: the slap backs' cluster (ReverbType::cluster)
++    int er_l_ = 0, er_r_ = 0, cl_n_ = 0;
++    ReverbAllpass cl_ap_[2];
++    ReverbLine cl_line_;
++    static constexpr float kClusterGain = 1.0f;
++    float cross_r_ = 0.0f;              // the left line's last echo, fed back to the right
+     int tap_entr_ = 0, tap_ol_[3] = {0, 0, 0}, tap_or_[3] = {0, 0, 0};
+     int tap_l_ = 0, tap_r_ = 0;
+     float tap_fb_ = 0.0f;
+--- a/third_party/picofaced5/include/d5_engine/d5_env.h
++++ b/third_party/picofaced5/include/d5_engine/d5_env.h
+@@ -40,6 +40,10 @@
+     // -108 -- and munt implements the MT-32 sibling the same way. Rising
+     // segments keep durations.
+     float r[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++    // fm1-d50: per-segment fall in dB/s for a segment into a sustain of 0 that starts at chip zero already (no distance to
++    // travel): Roland's D-50 VST falls from there at the release law's rate of the segment's own time byte (T4 50 / 60 / 80 /
++    // 100: 110 / 35 / 4.5 / 0.3 dB/s, the law's 112 / 36 / 4.2 / 0.5), where the empty segment ended the note at once.
++    float zr[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+ };
+ 
+ // ---------------------------------------------------------------------------
+@@ -145,18 +149,24 @@
+ // Nominal full level (p35=100, neutral velocity range) is 131; a hot
+ // strike on a full positive range reaches 155, which is the design
+ // ceiling -- 155 + envelope 100 = 255, the chip's full scale.
++inline constexpr int kTvaChipFloor = -13;
++
+ inline int tva_chip_level(int p35, int p36, int p14, bool is_pcm,
+                           int p37, int p38, int key, int vel127) {
+-    // fm1-d50 (issue #95): the Velocity Range's distance from 50 counts 6/16 of the ROM's figure, both the headroom it takes and the
+-    // velocity term. At the full value Pizzagogo's Lower (p36 94) moved 23 dB from velocity 24 to 120, where a reference recording of
+-    // the patch moves about 8 dB over its strikes; 6/16 gives 9.6. Velocity 100 lands within 0.8 dB of before on every factory patch
+-    // (Fantasia unchanged): soft strikes are what change. Fitted on one recording; 16 restores the ROM's.
++    // fm1-d50: the Velocity Range counts in full, as the ROM has it (v1.06 0x09C4-0x0A17). Issue #95 had scaled it to 6/16 from one
++    // recording; Roland's D-50 VST agrees with the ROM instead: a saw at velocity range 100 / 75 / 25 / 0 moves -23.7 / -12.1 / +12.1 /
++    // +23.7 dB from velocity 100 to 20 there and here (6/16 gave -8.7 / -4.5 / +4.5 / +8.6), and the static level steps between the
++    // ranges within 0.8 dB of the VST's. D5_TVA_VELO_Q16 6 restores #95.
+ #ifndef D5_TVA_VELO_Q16
+-#define D5_TVA_VELO_Q16 6
++#define D5_TVA_VELO_Q16 16
+ #endif
+     const int d50 = (p36 - 50) * D5_TVA_VELO_Q16 / 16;
+     const int mag = d50 < 0 ? -d50 : d50;
+-    int base = p35 + 31 - (mag + (mag >> 1)) - (is_pcm ? 0 : p14 >> 1);
++    // fm1-d50: the velocity headroom is the velocity term at velocity 100, (4 x 100 x |range - 50|) >> 8 = (25 x |d|) >> 4, so a
++    // strike at 100 is neutral whatever the range. Roland's D-50 VST: range 100 / 75 / 25 / 0 at velocity 100 all play at the
++    // neutral level (the ROM's 1.5 x |d| left them +1.1 / +0.75 / +0.6 / +0.6 dB hot), and the whole velocity curve then lands
++    // within 0.4 dB of the VST's at velocities 1..127.
++    int base = p35 + 31 - ((25 * mag) >> 4) - (is_pcm ? 0 : p14 >> 1);
+     if (base < 0) base = 0;
+     const int velT = d50 >= 0 ? (4 * d50 * vel127) >> 8
+                               : (4 * (-d50) * (128 - vel127)) >> 8;
+@@ -164,8 +174,9 @@
+     const int pt = (p37 & 0x3F) - 27;
+     const int dist = (p37 & 0x40) ? (key - pt) : (pt - key);
+     if (dist > 0) {
+-        const int prod = kTvaBiasCurve[p38 > 12 ? 12 : p38] * dist;
+-        if (prod >= 0x1000) return 0;      // hard mute past the curve
++        // fm1-d50: no mute past the curve. Roland's D-50 VST goes on down to a floor (see the return below): bias level 0 at 12 / 18 /
++        // 24 keys from the point gives -36.0 / -54.3 / -54.2 dB, here -35.8 and then silence.
++        const int prod = kTvaBiasCurve[p38 > 12 ? 12 : p38] * (dist > 64 ? 64 : dist);
+         bias = prod >> 5;
+     }
+     int chip = base + velT - bias;
+@@ -174,7 +185,9 @@
+     // over level 100's neutral at velocity 127, level 80 stays 3.8 dB
+     // under it, and a bias point below the key comes off before the cap.
+     if (chip > 142) chip = 142;
+-    return chip < 0 ? 0 : chip;
++    // fm1-d50: the floor is 144 units (54.2 dB) under level 100's 131, not 0 and silence: the VST holds -54.3 dB there whatever took
++    // the level down (level 100, 60, 30 with bias level 0 at 12..24 keys all land on it).
++    return chip < kTvaChipFloor ? kTvaChipFloor : chip;
+ }
+ 
+ // TVF envelope from bytes. D is the effective depth 0..255 the firmware
+@@ -231,7 +244,9 @@
+ inline void build_tva_env(const EnvBytes& b, int key, int vel127,
+                           float level, Env5Spec& out) {
+     const int kf = env_kf_shift(key, b.time_kf, 4);
+-    const int voff = (vel127 - 64) >> (6 - (b.vel_kf > 4 ? 4 : b.vel_kf));
++    // fm1-d50: zero-gated like the key's shift: with velocity keyfollow 0 the VST's attack is the same at velocity 20, 40, 63 and
++    // 127 (0.127 s, T1 50), where the arithmetic shift of a soft velocity still took one rate step (0.140 s under 64).
++    const int voff = b.vel_kf == 0 ? 0 : (vel127 - 64) >> (6 - (b.vel_kf > 4 ? 4 : b.vel_kf));
+     out.log_segments = true;
+     out.zero = level * fast_exp2(-6.25f);
+     for (int k = 0; k < 3; ++k)
+@@ -255,8 +270,20 @@
+     if (b.l[0] == 0) {
+         out.t[0] = 0.0f;
+     } else {
+-        const int idx = env_clamp_idx(b.t[0] + env_law(b.l[0]) / 2 - voff - kf);
+-        out.t[0] = env_ramp_seconds(160 + b.l[0], idx) * 0.53f;
++        // fm1-d50: time keyfollow 4 leaves the attack off the key: Roland's D-50 VST, TVA T1 50, keyfollow 4, at notes 36 / 48 / 60
++        // / 72 / 84 and velocities 40 / 100 / 127 (velocity keyfollow 0): the attack takes 0.65 of keyfollow 0's time every time,
++        // five rate steps, where key >> 0 gave the decays' 24 steps either way (0.53 s at note 36, 17 ms at 84). Keyfollow 0..3 and
++        // the velocity term (keyfollow 2, 4) agree as they were; the decays at 4 follow the key.
++        const int kfa = b.time_kf >= 4 ? 5 : kf;
++#ifndef D5_ATK_LAW
++#define D5_ATK_LAW 0.62f   // fm1-d50: 0.62 of the law, not half (see below)
++#endif
++        // fm1-d50: 0.62 of the law, in fractional rate steps. Roland's D-50 VST, T1 76 to L1 25 / 36 / 60 / 100 (held there): the
++        // -3 dB point at 2.34 / 2.03 / 1.69 / 1.50 s; this engine with half the law 1.78 s at L1 36 and 1.57 at 60, now 2.30 /
++        // 2.00 / 1.69 / 1.48.
++        const float fidx = static_cast<float>(b.t[0] - voff - kfa) + D5_ATK_LAW * static_cast<float>(env_law(b.l[0]));
++        const float cidx = fidx < 1.0f ? 1.0f : (fidx > 127.0f ? 127.0f : fidx);
++        out.t[0] = static_cast<float>(160 + b.l[0]) * fast_exp2(cidx * 0.125f) * (1.0f / kRampClock) * 0.53f;
+     }
+     out.r[0] = 0.0f;
+     for (int k = 1; k < 4; ++k) {
+@@ -269,6 +296,7 @@
+         const int idx = env_clamp_idx(env_law(dist) + u125);
+         out.t[k] = env_ramp_seconds(dist, idx);
+         out.r[k] = 0.0f;
++        out.zr[k] = kRampClock * fast_exp2(-env_clamp_idx(u125) * 0.125f) * (6.0206f / 16.0f);
+     }
+     // Release: rate-constant, 1.25 on the byte, no law. In dB/s through
+     // the 0.376 dB chip unit; Env5's rate semantics resolve the duration
+@@ -282,7 +310,7 @@
+ 
+ class Env5 {
+ public:
+-    void start(const Env5Spec& spec, float sample_rate) {
++    void start(const Env5Spec& spec, float sample_rate, float from = 0.0f) {
+         spec_ = spec;
+         sr_ = sample_rate;
+         // No level reset here: a retriggered voice keeps what the ramp
+@@ -293,6 +321,13 @@
+         // sounding note in one sample. Only construction starts at 0.
+         held_ = true;
+         arm(0, spec_.l[0]);
++        // fm1-d50: a linear attack that starts no lower than `from` (the TVF's register floor, see SynthVoice) keeps its rate, so
++        // it arrives that much earlier.
++        if (from > 0.0f && !seg_log_ && remaining_ > 0 && level_ < from && spec_.l[0] > from) {
++            remaining_ = static_cast<int32_t>(remaining_ * (spec_.l[0] - from) / (spec_.l[0] - level_));
++            level_ = from;
++            step_ = remaining_ > 0 ? (spec_.l[0] - level_) / remaining_ : 0.0f;
++        }
+     }
+ 
+     void release() {
+@@ -334,7 +369,7 @@
+         }
+     }
+     D5_INL float level() const {
+-        if (spec_.log_segments && remaining_ <= 0 && !coast_ && level_ <= 1.05e-3f) return 0.0f;
++        if (spec_.log_segments && remaining_ <= 0 && !coast_ && level_ <= 1.05e-3f && to_zero_) return 0.0f;
+         return level_ < 0.0f ? 0.0f : level_;
+     }
+ 
+@@ -427,12 +462,29 @@
+             // note, a faint ghost tone. Rises still start at the floor.
+             const float kBelow = 3.2e-5f;
+             const bool rising = target > level_;
+-            const float lo = rising ? kFloor : kBelow;
++            // fm1-d50: a rise starts at the floor under the envelope's own level (spec_.zero is level x 2^-6.25), not at an
++            // absolute -60 dB. Roland's D-50 VST, T1 55 / 76, TVA level 100 / 68 / 40: the attack's -30 .. -1 dB marks do not move
++            // with the level (T1 76: -3 dB at 1.14 / 1.13 / 1.09 s); from the absolute floor a quieter partial climbed a shorter
++            // dB distance at the same duration and reached -3 dB late (1.14 / 1.45 / 1.41 s).
++#ifndef D5_RISE_REL
++#define D5_RISE_REL 1
++#endif
++            const float lo = rising ? ((D5_RISE_REL && spec_.zero > 0.0f) ? kFloor * 215.27f * spec_.zero : kFloor) : kBelow;   // 215.27 = 2^6.25 / 2^-1.5: unchanged at the nominal level (chip 131)
+             const float from = level_ < lo ? lo : level_;
+             const float z = spec_.zero > kFloor ? spec_.zero : kFloor;
+             const bool to_zero = target <= z && (seg >= 3 || (seg == 4));
+             const float to = to_zero ? z : (target < kFloor ? kFloor : target);
+             coast_ = to_zero && spec_.zero > 0.0f;
++            to_zero_ = to_zero || target < kFloor * 0.5f;   // fm1-d50: a low level held on purpose (the TVA floor) is no silence
++            // At chip zero already, heading for silence: fall at the byte's rate (a release by its own rate law -- the VST
++            // releases a note held at chip zero at T5 45 in 0.4 s, the same slope as from sustain 20, where the empty distance
++            // cut it in one sample).
++            const float zrate = spec_.r[seg] > 0.0f ? spec_.r[seg] : spec_.zr[seg];
++            if (coast_ && target <= 0.0f && zrate > 0.0f && from <= to * 1.001f) {
++                level_ = from; remaining_ = 0; step_ = 0.0f;
++                factor_ = fast_exp2(-zrate * (0.16609640f / sr_));   // 10^(-rate / 20 / sr)
++                return;
++            }
+             if (spec_.r[seg] > 0.0f) {
+                 // Rate semantics: duration follows from the dB distance.
+                 const float dist_db = 20.0f * std::log10(from / to);
+@@ -465,6 +517,7 @@
+     float factor_ = 1.0f;
+     bool seg_log_ = false;
+     bool coast_ = false;          // ramping past chip zero at the segment's rate
++    bool to_zero_ = true;         // the segment heads for silence (not a low sustain)
+     int32_t remaining_ = 0;
+     int seg_ = 0;
+     bool held_ = false;
+--- a/third_party/picofaced5/include/d5_engine/d5_fastmath.h
++++ b/third_party/picofaced5/include/d5_engine/d5_fastmath.h
+@@ -139,7 +139,8 @@
+ inline float D5_MATH(fast_exp2)(float x) {
+     if (x < -126.0f) return 0.0f;
+     if (x > 127.0f) x = 127.0f;
+-    const int n = static_cast<int>(x) - (x < 0.0f ? 1 : 0);   // floor
++    int n = static_cast<int>(x);                // floor: a negative integer x stays n (f = 0), never n - 1 with f = 1.0,
++    if (static_cast<float>(n) > x) --n;         // which read kExp2 one entry past its end (exp2(-10) came out 0)
+     const float f = x - static_cast<float>(n);
+     const float y = f * kExpSize;
+     const int i = static_cast<int>(y);          // fm1-d50: f rounded to 1.0 gives kExpSize, frac 0; the spare entry covers i+1
+--- a/third_party/picofaced5/include/d5_engine/d5_lfo.h
++++ b/third_party/picofaced5/include/d5_engine/d5_lfo.h
+@@ -95,6 +95,13 @@
+         restart_delay();
+     }
+ 
++    // fm1-d50: a live edit (DT1 into the temporary area, the editor pages): the new rate, wave, delay and sync, phase kept. The
++    // tone's LFOs were only set up by configure, so an edited rate did nothing until the next program change.
++    void respec(const LfoSpec& spec) {
++        spec_ = spec;
++        inc_ = lfo_rate_hz(spec.rate) / sr_;
++    }
++
+     // Sync mode 2: any new note in the tone restarts this LFO's phase and
+     // its delay in the voices already sounding.
+     void retrigger() {
+@@ -131,6 +138,22 @@
+         // never reaching the static level), the random value is uniform
+         // over the full +/-1 and holds for HALF a period (its spread
+         // equals the triangle's on every route).
++        // fm1-d50: the EPROM agrees on every shape (v2.10/v1.06 kernel
++        // 0x16C1-0x1728, called from the tick loop at 0x1534). The phase
++        // word counts DOWN by the rate table per tick; triangle =
++        // 2*(0x3FFF-p) below 0x8000 and 2*(p-0xC000) above, sawtooth =
++        // p-0x8000, square = 0x7FFF while p >= 0x8000 else 0, random =
++        // a word read from memory at TM0+0x400 whenever bit 15 of the
++        // phase flips (twice per period). A sync restart (0x1655) loads
++        // p = 0xFFFF, the top of every wave. Rendered against the VST at
++        // rate 40 (tri, saw, square, synced) the pitch tracks match within
++        // a few cents over two periods. Two details where the ROM and the
++        // VST differ, the VST kept: the ROM holds a synced random wave at
++        // +max for its first half period (the VST starts elsewhere), and
++        // a patch load (0x1729) sets every free-running phase to the top,
++        // where the VST sits half a cycle in. The delay law matches the
++        // VST within 15 ms at delays 30..80 (the ROM counts to 0x3F00,
++        // i.e. 1008 not 1024 ticks at delay 100; the VST is nearer 1024).
+         switch (spec_.wave) {
+             case LfoWave::kSawtooth: v = 1.0f - 2.0f * phase_; break;
+             case LfoWave::kSquare:   v = phase_ < 0.5f ? 1.0f : 0.0f; break;
+@@ -276,6 +299,9 @@
+     180, 200, 224, 248, 288, 308, 344, 384, 428, 476, 532, 592, 660,
+     736, 820, 916, 1020};
+ 
++#ifndef D5_PENV_SKIP_TICKS
++#define D5_PENV_SKIP_TICKS 2.0f   // fm1-d50: the empty segment still costs two ticks (VST: 0 / 1 / 2 / 3 ticks tried, 2 within 1.6 c after it)
++#endif
+ class PitchEnv {
+ public:
+     void start(const PitchEnvSpec& spec, float sample_rate,
+@@ -312,7 +338,9 @@
+         // ms, every time, while the TVA is already 2 ms in. Until then the
+         // pitch rests on L0. (Two partials on opposite P-ENV modes owe
+         // their later phase relation to exactly this area.)
+-        pre_ = static_cast<int32_t>(kPEnvStartTicks * sr_ / kTickHz);
++        // fm1-d50: a ramp leaves a tick earlier than a jump lands: the VST's pitch ramps (T1 25/30, either mode) run 10 ms ahead
++        // of a 1.4-tick start, the same shape, so a first segment that ramps waits 0.4 ticks.
++        pre_ = static_cast<int32_t>((jump_[0] ? kPEnvStartTicks : kPEnvStartTicks - 1.0f) * sr_ / kTickHz);
+         if (pre_ <= 0) arm(0, spec_.l1);
+     }
+ 
+@@ -372,6 +400,16 @@
+     void D5_HOT_SHARED(arm)(int seg, float target) {
+         seg_ = seg;
+         remaining_ = static_cast<int32_t>(t_[seg] * sr_);
++        // fm1-d50: a segment with nothing to travel takes no time but two ticks (D5_PENV_SKIP_TICKS). Roland's D-50 VST, L0 = L1 (0 or 100) or L1 = L2 = 100 with
++        // T1/T2 30..40: its pitch leaves for the next level at once, where the engine held the level for the whole 1.1-3.5 s.
++        {
++            const float d = target - level_;
++            if (d < 1e-4f && d > -1e-4f) {
++                level_ = target; step_ = 0.0f;
++                remaining_ = static_cast<int32_t>(D5_PENV_SKIP_TICKS * sr_ / kTickHz);
++                return;
++            }
++        }
+         if (jump_[seg]) {
+             level_ = target;          // instant, then hold the tick out
+             step_ = 0.0f;
+--- a/third_party/picofaced5/include/d5_engine/d5_patch.h
++++ b/third_party/picofaced5/include/d5_engine/d5_patch.h
+@@ -72,6 +72,7 @@
+         spec_ = spec;
+         for (int i = 0; i < kVoices; ++i) voices_[i].set_partial_balance(spec.voice.balance);   // fm1-d50: the sounding notes too
+         update_lfo_mask();
++        for (int i = 0; i < 3; ++i) lfo_[i].respec(spec.voice.lfo[i]);
+         eq_.retune(spec.eq, sr_);
+         chorus_.set_type(spec.chorus.type);
+         chorus_.set_rate(spec.chorus.rate);
+@@ -183,7 +184,7 @@
+             // The slot rejoins the pool at key-up, not when its release
+             // ends -- that is what lets a fast passage keep taking voices
+             // whose tails are still audible.
+-            if (!freed_[i]) {
++            if (!freed_[i] && i < limit_) {
+                 freed_[i] = true;
+                 free_q_[(q_head_ + q_count_) % kVoices] = static_cast<uint8_t>(i);
+                 ++q_count_;
+@@ -832,12 +833,20 @@
+             const float lo = ll * lw, up = ul * uw;
+             if (om == 1) {
+                 reverb_.process(0.5f * (lo + up), lo, up, l, r);
+-            } else if (om == 2) {
+-                reverb_.process(up, 0.0f, up, l, r);
+-                l = lo;
+             } else {
+-                reverb_.process(lo, lo, 0.0f, l, r);
+-                r = up;
++                // VST matching: preserve modes 3/4 routing; dry balance also affects the non-reverberant tone.
++                const float bb = spec_.reverb.balance < 0.0f ? 0.0f : (spec_.reverb.balance > 1.0f ? 1.0f : spec_.reverb.balance);
++                const float dryf = bb > 0.5f ? 2.0f * (1.0f - bb) : 1.0f;
++                constexpr float kMode34 = 1.122f;
++                if (om == 2) {
++                    reverb_.process(up, 0.0f, up, l, r);
++                    l = lo * dryf;
++                } else {
++                    reverb_.process(lo, lo, 0.0f, l, r);
++                    r = up * dryf;
++                }
++                l *= kMode34;
++                r *= kMode34;
+             }
+         }
+         l = saturate(l * spec_.volume);
+--- a/third_party/picofaced5/include/d5_engine/d5_patch_map.h
++++ b/third_party/picofaced5/include/d5_engine/d5_patch_map.h
+@@ -90,6 +90,15 @@
+     return static_cast<float>(raw - 7) * (1.0f / 7.0f);
+ }
+ 
++// fm1-d50: the PW and TVF aftertouch ranges in the D-50 kernel's steps (v1.06 0x10CE / 0x113B): |r| becomes r + (r >> 1),
++// 0, 1, 3, 4, 6, 7, 9, 10 of 10, not r / 7. Full range is unchanged (the VST's full-pressure fits stay as they are).
++inline float atfold_rom(uint8_t v) {
++    const int raw = v > 14 ? 14 : v;
++    const int r = raw < 7 ? 7 - raw : raw - 7;
++    const float q = static_cast<float>(r + (r >> 1)) * 0.1f;
++    return raw < 7 ? -q : q;
++}
++
+ // The second curve family, from the same battery: 101 entries spanning
+ // exactly 0..1.0 in the firmware's Q15 unit, sitting immediately after the
+ // keyfollow table at 0xE28D8. Roughly x^1.8 -- convex, but nothing like the
+@@ -149,6 +158,16 @@
+     0.700787f, 0.724409f, 0.748031f, 0.771654f, 0.795276f, 0.826772f, 0.858268f, 0.881890f,
+     0.905512f, 0.929134f, 0.952756f, 0.984252f, 1.000000f};
+ 
++// fm1-d50: the VST's P-Mod LFO depth over kPModCurve's, at depth 0, 10, .. 100, interpolated (see map_common)
++inline float pmod_trim(int d) {
++    static constexpr float kTrim[11] = {0.0f, 0.82f, 0.90f, 0.92f, 0.94f, 0.95f, 0.97f, 0.98f, 0.99f, 1.0f, 1.0f};
++    if (d <= 5) return 0.0f;
++    if (d >= 100) return 1.048f;              // (VST 1226 cents p2p at 100, here 1141 on the curve)
++    if (d < 10) return kTrim[1] * static_cast<float>(d - 5) / 5.0f;
++    const int i = d >= 100 ? 9 : d / 10;
++    return kTrim[i] + (kTrim[i + 1] - kTrim[i]) * static_cast<float>(d - 10 * i) * 0.1f;
++}
++
+ // A P-ENV level byte -- panel -50..+50 around 50 -- through the ROM's own
+ // magnitude curve (kPEnvLevel, IC25 0x14D5), normalized to -1..+1. The
+ // per-note velocity scale turns it into cents in PitchEnv::start.
+@@ -374,8 +393,8 @@
+     v.tva_lfo[index] = lfo_route(p[51], p[52]);
+     // The three aftertouch ranges, panel -7..+7 stored 0..14, folded to
+     // -1..+1: PW depth (offset 12), TVF (34), TVA (53).
+-    v.pw_at[index]  = static_cast<float>(atfold(p[12]));
+-    v.tvf_at[index] = static_cast<float>(atfold(p[34]));
++    v.pw_at[index]  = atfold_rom(p[12]);
++    v.tvf_at[index] = atfold_rom(p[34]);
+     v.tva_at[index] = static_cast<float>(atfold(p[53]));
+     // WG Mod Bend Mode, offset 5: how far the pitch wheel reaches this
+     // partial at all (IC25 0x0E4D, mode & 3, zero skips). OFF mutes it --
+@@ -416,7 +435,11 @@
+     // full scale +-600 cents. The ROM merges the two controller terms
+     // additively at 0x1552, ahead of the same 0x0FFF clamp that caps the
+     // LFO depth -- a lever and a hard press can overdrive into one clamp.
+-    const float pmod = kPModCurve[c[22] > 100 ? 100 : c[22]];
++    // fm1-d50: and trimmed to Roland's D-50 VST (one saw partial on LFO-1, a triangle at rate 50; p2p pitch of the fundamental,
++    // fresh-process renders): on the curve alone the vibrato ran 9 to 24 % deep below depth 50 (VST 36 / 91 / 145 / 272 cents at
++    // 10 / 20 / 30 / 50, here 45 / 99 / 162 / 288) and still at depth 5 (VST none, here 18), within 2 % from 60 to 95.
++    const int pm = c[22] > 100 ? 100 : c[22];
++    const float pmod = kPModCurve[pm] * pmod_trim(pm);
+     v.pitch_lfo[0].depth *= pmod;
+     v.pitch_lfo[1].depth *= pmod;
+     v.lever_amount = kPModCurve[c[23] > 100 ? 100 : c[23]];
+--- a/third_party/picofaced5/include/d5_engine/d5_pcm_voice.h
++++ b/third_party/picofaced5/include/d5_engine/d5_pcm_voice.h
+@@ -56,6 +56,32 @@
+ // high, the bass and piano loops one to two octaves high.
+ inline constexpr float kPcmPitchRefHz = 32000.0f / 128.0f;
+ 
++// fm1-d50: PCM partials sit 2.4 dB under full-scale words against the synth partials. Roland's D-50 VST, one PCM partial in
++// structure 3 against a square at note 48 (both through the same tone path): waves 1..100 at note 60 read 1.3..2.6 dB louder
++// here, median 2.35 (one-shots and loops alike, notes 36 and 84 within 0.8 dB of it).
++#ifndef D5_PCM_GAIN
++#define D5_PCM_GAIN 0.759f
++#endif
++inline constexpr float kPcmScale = D5_PCM_GAIN / 32768.0f;
++
++// fm1-d50: Roland's D-50 VST plays its PCM waves brighter at the top than this engine through the FM-1's 32 -> 44.1 kHz
++// resampler: every wave and note the same, B - A -0.4 / -1.4 / -2.4 / -1.6 dB at 11 / 12 / 13.5 / 14.5 kHz (waves 76, 87, 92,
++// 94, 96; notes 36..84 and coarse -2..+2 octaves alike, so not the interpolation, which would follow the rate). The synth
++// partials do not show it (saw, square note 36: within 0.8 dB to 14 kHz). A peak at 13.6 kHz, Q 0.95, +2.57 dB fits the
++// difference within 0.3 dB from 0 to 15 kHz.
++#ifndef D5_PCM_HF
++#define D5_PCM_HF 1
++#endif
++#ifndef D5_PCM_HF_HZ
++#define D5_PCM_HF_HZ 13600.0f
++#endif
++#ifndef D5_PCM_HF_Q
++#define D5_PCM_HF_Q 0.95f
++#endif
++#ifndef D5_PCM_HF_DB
++#define D5_PCM_HF_DB 2.57f
++#endif
++
+ class PcmVoice {
+ public:
+     void note_on(const PcmSampleRef& s, float note, float velocity,
+@@ -70,8 +96,27 @@
+         rate_ = f / kPcmPitchRefHz;
+         rate_ *= sample_rate > 0.0f ? (32000.0f / sample_rate) : 1.0f;
+         rate_ *= detune;
++        // fm1-d50: the chip's address step has 8 fractional bits and comes out of its pitch table 4.5 cents under the exact
++        // rate. Roland's D-50 VST, PCM wave 61 at notes 24..96 against this engine: +4..6 cents at the top, +12 at note 48 and
++        // up to +27 at notes 24..38 in a pattern that repeats by octave below note 48; the truncation of rate x 2^-4.5/1200 to
++        // 1/256 predicts every note within 0.55 cents on average.
++        {
++            // F# and A sit a little higher in its table (notes 54 / 66 / 78 one step over, 81 one step): 3.8 and 4.0 cents
++            static constexpr float kTrim[12] = {0.997404f, 0.997404f, 0.997404f, 0.997404f, 0.997404f, 0.997404f,
++                                                0.997808f, 0.997404f, 0.997404f, 0.997692f, 0.997404f, 0.997404f};
++            int k = static_cast<int>(note + 0.5f) % 12;
++            rate_ *= kTrim[k < 0 ? k + 12 : k];
++        }
++        {
++            const int q = static_cast<int>(rate_ * 256.0f);
++            rate_ = static_cast<float>(q < 1 ? 1 : q) * (1.0f / 256.0f);
++        }
+         sr_ = sample_rate;
+         env_.start(env, sample_rate);
++#if D5_PCM_HF
++        hf_set(sample_rate);
++        hz1_ = hz2_ = 0.0f;
++#endif
+     }
+ 
+     void note_off() { env_.release(); }
+@@ -106,8 +151,8 @@
+             // of the signal on VIOLlp, and exactly nothing on Noise, whose last
+             // word happens to equal its first.
+             const uint32_t j = (index + 1 < length) ? index + 1 : (looped ? 0u : index);
+-            const float a = data[index] * (1.0f / 32768.0f);
+-            const float b = data[j] * (1.0f / 32768.0f);
++            const float a = data[index] * kPcmScale;
++            const float b = data[j] * kPcmScale;
+             const float sample = a + (b - a) * frac;
+ 
+             // Position is an exact word index plus a float fraction, not a double (the Cortex-M33 has no double unit): the integer
+@@ -131,11 +176,38 @@
+             if (env_.finished()) active = false;
+             out[k] = sample * amp * gain * amp_m;
+         }
++#if D5_PCM_HF
++        if (active || hz1_ != 0.0f || hz2_ != 0.0f) {
++            const float b0 = hb0_, b1 = hb1_, b2 = hb2_, a1 = ha1_, a2 = ha2_;
++            float z1 = hz1_, z2 = hz2_;
++            for (int k = 0; k < m; ++k) {
++                const float x = out[k], y = b0 * x + z1;
++                z1 = b1 * x - a1 * y + z2;
++                z2 = b2 * x - a2 * y;
++                out[k] = y;
++            }
++            // a finished partial's filter rings down to exact zero (denormals cost cycles on some cores), then is skipped
++            if (!active && (z1 < 0.0f ? -z1 : z1) + (z2 < 0.0f ? -z2 : z2) < 1.0e-9f) z1 = z2 = 0.0f;
++            hz1_ = z1; hz2_ = z2;
++        }
++#endif
+         index_ = index; frac_ = frac; active_ = active;
+         pitch_io = pitch; amp_io = amp_m;
+     }
+ 
+ private:
++#if D5_PCM_HF
++    // A peak over the top octave, after the interpolation and the envelope: the RBJ peaking biquad at the output rate.
++    void hf_set(float sr) {
++        const float A = std::pow(10.0f, D5_PCM_HF_DB / 40.0f);
++        const float w = 2.0f * 3.14159265f * D5_PCM_HF_HZ / sr;
++        const float cs = std::cos(w), al = std::sin(w) / (2.0f * D5_PCM_HF_Q);
++        const float a0 = 1.0f + al / A;
++        hb0_ = (1.0f + al * A) / a0; hb1_ = -2.0f * cs / a0; hb2_ = (1.0f - al * A) / a0;
++        ha1_ = hb1_; ha2_ = (1.0f - al / A) / a0;
++    }
++    float hb0_ = 1.0f, hb1_ = 0.0f, hb2_ = 0.0f, ha1_ = 0.0f, ha2_ = 0.0f, hz1_ = 0.0f, hz2_ = 0.0f;
++#endif
+     PcmSampleRef s_{};
+     TvaEnv env_{};
+     uint32_t index_ = 0;
+--- a/third_party/picofaced5/include/d5_engine/d5_synth_voice.h
++++ b/third_party/picofaced5/include/d5_engine/d5_synth_voice.h
+@@ -35,6 +35,18 @@
+ #include "d5_engine/d5_hot.h"
+ #include "d5_engine/d5_mod.h"
+ #include "d5_engine/d5_mod.h"
++
++// fm1-d50: the chip's partial output is an integer, truncated toward zero (munt's unlog: a 13-bit value shifted right). Roland's
++// D-50 VST plays a saw at cutoff 0 (chip 55, -55 dB) as a three-level wave, 0 and +-1 step, and resonance, which takes half its
++// value off the TVA level, pushes it under the step: cutoff 0 at resonance 20 is a train of single steps, at 30 silence. The
++// step in partial output units (fitted on the suite's cutoff 0..20 cases: 5e-5 .. 1.4e-4 tried, 6e-5 best) applies below chip
++// D5_PARTIAL_QUANT_CV only, where the partial is quiet enough for it to show; above it it is under the output's own LSB.
++#ifndef D5_PARTIAL_QUANT
++#define D5_PARTIAL_QUANT 6e-5f
++#endif
++#ifndef D5_PARTIAL_QUANT_CV
++#define D5_PARTIAL_QUANT_CV 96.0f
++#endif
+ 
+ namespace d5 {
+ 
+@@ -85,6 +97,10 @@
+     Env5Spec tva_env{};
+ };
+ 
++// fm1-d50: the synth pitch's second error, cents, notes 24..96 (SynthPartial::note_on, D5_SYNTH_PITCH_FIX)
++inline constexpr float kSynthPitchFix[73] = {
++    -0.78f, -1.42f, 1.24f, -2.98f, -3.43f, -1.95f, -0.34f, 0.00f, 0.94f, -1.92f, -0.64f, 0.21f, -0.76f, -1.42f, 1.22f, -0.94f, -1.48f, -0.12f, -0.33f, 0.00f, 0.93f, -0.47f, -0.65f, 0.21f, -0.76f, -0.27f, 1.23f, -0.95f, -0.53f, 0.79f, -0.33f, 0.00f, 0.93f, -0.47f, 0.00f, 0.85f, -0.15f, -0.27f, -0.39f, -0.44f, 0.00f, -0.12f, -0.33f, 0.00f, -0.21f, -0.11f, 0.00f, -0.11f, -0.15f, 0.00f, -0.12f, -0.19f, 0.00f, -0.12f, -0.11f, 0.00f, 0.00f, -0.11f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, -0.06f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f, 0.00f};
++
+ class SynthPartial {
+ public:
+     void note_on(const SynthSpec& spec, float note, float velocity,
+@@ -98,6 +114,35 @@
+         phase_ = 0.0f;
+         active_ = true;
+         freq_ = 440.0f * std::pow(2.0f, (note - 69.0f) / 12.0f) * detune;
++#ifndef D5_SYNTH_PITCH_QUANT
++#define D5_SYNTH_PITCH_QUANT 1
++#endif
++#ifndef D5_SYNTH_PITCH_FIX
++#define D5_SYNTH_PITCH_FIX 1
++#endif
++#if D5_SYNTH_PITCH_QUANT
++        // fm1-d50: the chip's pitch is a whole 1/1024 octave, truncated, and 0.24 cents under the exact. Roland's D-50 VST, a square
++        // at every note 24..96: from note 60 up its error against the exact pitch repeats every three semitones (+0.24 / +0.61 /
++        // +1.00 cents, 85 1/3 units a semitone), which this predicts within 0.45 cents (mean 0.1); below note 60 a second,
++        // octave-periodic error of up to 3 cents is left (not modelled).
++        {
++            const float oct = note * (1.0f / 12.0f) + (detune > 0.0f && detune != 1.0f ? fast_log2(detune) : 0.0f);
++            const float pu = static_cast<float>(static_cast<int>(oct * 1024.0f + 1e-3f));
++            freq_ = 440.0f * std::pow(2.0f, pu * (1.0f / 1024.0f) - 69.0f / 12.0f) * 0.99986137f;
++#if D5_SYNTH_PITCH_FIX
++            // fm1-d50: the second error, from the table: Roland's D-50 VST, saw at notes 24..96 (and the same pitch reached
++            // through coarse 24..48), its error against this engine in cents per final note. It depends on the note only, not on
++            // how coarse and key reach it; it is 0 from note 84 up, up to 3.4 cents at note 28, and runs in steps that hold over
++            // octaves (C: -0.76 at notes 24..48, -0.15 at 60..72). Octave-stacked partials beat in the VST because of it.
++            // Only on whole notes (no fine or master tune): measured there; a Lower tuned +8 cents read 0.15 cents further off.
++            if (detune == 1.0f) {
++                int k = static_cast<int>(note + 0.5f);
++                while (k < 24) k += 12;
++                if (k <= 96) freq_ *= fast_exp2(kSynthPitchFix[k - 24] * (1.0f / 1200.0f));
++            }
++#endif
++        }
++#endif
+         // No per-waveform pitch offset here: the D-50 firmware is
+         // waveform-blind on the pitch path (proven: the only coarse/fine
+         // ingestion is ic25 0x0357-0x03E3, and 0x2480 pins the neutral
+@@ -138,10 +183,32 @@
+         // 22 and 15. The base register itself is one unit per unit
+         // (2 * panel + 54 lands where the VST's cutoff sweep lands), so the
+         // factor belongs to the envelope path alone.
+-        env_units_ = 2.0f * spec.tvf_env_depth * 100.0f * (109.0f / 64.0f)
++        // fm1-d50: one cutoff unit per unit after all, as the byte says. Read on the VST with each side's own static map (the
++        // static cutoff whose harmonic profile matches the sustained envelope, saw, note 48, KF 0): depth 20 / 40 / 70 / 100 at
++        // velocity range 0 move the cutoff 6 / 12 / 24 / 32 panel steps there (vel 20 and 127 alike), 0.33 a step per depth unit,
++        // and range 25 / 75 / 100 at vel 127 and 100 at vel 40 / 64 / 100 follow the 109 + vel*sens/64 - sens term above within
++        // 2 steps. The doubled byte (Arco Strings, 2 units) swung 14 / 26 / 48 there.
++#ifndef D5_TVF_ENV_SCALE
++#define D5_TVF_ENV_SCALE 1.0f
++#endif
++        env_units_ = D5_TVF_ENV_SCALE * spec.tvf_env_depth * 100.0f * (109.0f / 64.0f)
+                      * velTerm * (100.0f / 256.0f) * 0.01f;
+         // env_units_ is "chip units per unit of envelope level" -- the
+         // Env5 output 0..1 scales it below.
++#ifndef D5_TVF_ENV_QUANT
++#define D5_TVF_ENV_QUANT 1
++#endif
++#if D5_TVF_ENV_QUANT
++        // fm1-d50: each envelope level lands on a whole chip unit, (L * D) >> 8 as the firmware writes it: the fractional part the
++        // float law kept made every sustained envelope about a unit bright of Roland's D-50 VST, which the static base hid.
++        if (env_units_ > 0.0f) {
++            const float u = env_units_ * 100.0f;
++            auto q = [u](float lv) { return lv <= 0.0f ? lv : static_cast<float>(static_cast<int>(lv * u + 1e-3f)) / u; };
++            for (int k = 0; k < 3; ++k) spec_.tvf_env.l[k] = q(spec_.tvf_env.l[k]);
++            spec_.tvf_env.sustain = q(spec_.tvf_env.sustain);
++            spec_.tvf_env.end = q(spec_.tvf_env.end);
++        }
++#endif
+         // The D-50's own base cutoff, byte-exact from IC25 0x0809-0x08EB:
+         // a 16-bit accumulator takes (cutoff + 27) * 128, plus or minus
+         // the bias (table 0x08EC magnitude times the distance past the
+@@ -157,7 +224,14 @@
+         // drifting further shut above it. Roland's D-50 VST, dry, puts
+         // Arco Strings' tenth harmonic at -25 dB on three octaves; the old
+         // base gave -57.
+-        base_cv_ = spec.cutoff * 200.0f + 54.0f
++        // fm1-d50: 55, not the EPROM's 54 (plugin and EPROM disagree; the sound follows the plugin). Roland's D-50 VST, saw at
++        // note 60, cutoff 30..60: every static cutoff reads a chip unit brighter than 2 * cutoff + 54 (brightness 0.3..1.7 dB,
++        // the attenuated region 0.9 dB louder), and with the envelope levels on whole units (D5_TVF_ENV_QUANT) the enveloped
++        // cases agree with 55 too (54: 1 / 36 of them, 55: 36 / 36).
++#ifndef D5_TVF_BASE_CV
++#define D5_TVF_BASE_CV 55.0f
++#endif
++        base_cv_ = spec.cutoff * 200.0f + D5_TVF_BASE_CV
+                    + (spec.cutoff_keyfollow - spec.pitch_keyfollow)
+                      * (85.0f / 64.0f) * static_cast<float>(key_rel60);
+         // TVF bias: past the bias point, in its direction, the cutoff
+@@ -181,13 +255,61 @@
+             const float cap = 216.0f - (16.0f / 12.0f) * (note - 60.0f);
+             if (base_cv_ > cap) base_cv_ = cap;
+         }
++        // fm1-d50: the register's floor. Roland's D-50 VST is silent below about chip 46 (a saw at note 84, keyfollow -1, panel 25
++        // and under: nothing; panel 30, chip 50: -93 dB, as here), and an envelope rising from a base under it starts at the floor
++        // and still lands on base + envelope: at note 84, keyfollow -1, cutoff 20, depth 100, T1 60 the VST reaches 20 / 6 / 2 dB
++        // under the open level at 95 / 174 / 197 ms where the plain ramp from chip 30 took 173 / 254 / 277. So the swing is
++        // envelope's attack starts at the level that puts the cutoff on the floor, at the ramp's own rate.
++        lift_ = 0.0f;
++        if (base_cv_ < kCutoffFloor && env_units_ > 0.0f) {
++            lift_ = (kCutoffFloor - base_cv_) / (env_units_ * 100.0f);
++            if (lift_ > 1.0f) lift_ = 0.0f;   // the envelope never reaches the floor: silent anyway
++        }
+         // Pulse width: panel byte to the chip's 0..255, velocity-shifted
+         // (Partial.cpp:222-227); at or below 128 the wave is symmetric.
+-        float pw255 = spec.pulse_width * 255.0f
++        // fm1-d50: the panel byte lands on a whole register value, T[k] = round(2.55 k) (IC25 0x02EC). Roland's D-50 VST, square
++        // at note 48: panel 10 / 30 / 70 (25.5 / 76.5 / 178.5 unrounded) null h8 / h14 3..5 dB deeper than the unrounded duty did;
++        // the register rounds half up (+0.5 everywhere broke panel 0 / 20 / 40, plain truncation 10 / 30 / 70).
++        // (pulse_width is byte / 100 in float: 0.1f * 255 reads 25.499998, hence the 1e-3 before the cut)
++// fm1-d50: the panel's pulse width reaches the register as round(2.56 x panel), not the EPROM table's round(2.55 x panel):
++// Roland's D-50 VST puts the pulse's spectral nulls of panel 60 / 80 one register unit narrower (sqr n48: h32 -70 dB at 60,
++// h18 at 80), which only 60, 80 and 100 (clamped at 255) tell apart from 2.55.
++// fm1-d50: the resonance's 0.63 (-4 dB) under munt's law holds only low in the filter's range. The suite's resonance-20 saws
++// at higher cutoffs (cutoff 60..100 note 60, cutoff 50..60 note 72 with key follow) ring at munt's full level; applied
++// everywhere, the 0.63 left their peak harmonics 2..2.6 dB low. The factor now opens from 0.63 to 1 over chip cutoff 130..155
++// (after the fade-in at 128..144). Suite 464 / 787.3 -> 467 / 768.8; 1.0 everywhere gave 465 / 768.0.
++#ifndef D5_RES_CVLAW
++#define D5_RES_CVLAW 1
++#endif
++#ifndef D5_RES_CVA
++#define D5_RES_CVA 130.0f
++#endif
++#ifndef D5_RES_CVB
++#define D5_RES_CVB 155.0f
++#endif
++#ifndef D5_PW_SCALE
++#define D5_PW_SCALE 256.0f
++#endif
++        float pw255 = static_cast<float>(static_cast<int>(spec.pulse_width * D5_PW_SCALE + 0.501f))
+                       + (vel127 - 64.0f) * spec.pw_velo;
+         pw255_ = pw255 < 0.0f ? 0.0f : (pw255 > 255.0f ? 255.0f : pw255);
+         res_ = spec.resonance * 30.0f + 1.0f;              // chip range 1..31
+         res_amp_ = fast_exp2(1.0f - (32.0f - res_) * 0.25f);
++        // fm1-d50: Roland's D-50 VST rings 3.7-4.6 dB under munt's law up to resonance 26 and meets it at 30, where both
++        // self-oscillate (saw, cutoff 50, note 36: peak +7.1 / +19.8 / +25.4 / +28.0 / +36.0 dB at 10 / 20 / 24 / 26 / 30).
++        {
++            const float up = res_ > 27.0f ? (res_ - 27.0f) * 0.25f : 0.0f;
++#ifndef D5_RES_LOW
++#define D5_RES_LOW 0.63f
++#endif
++            res_low_ = D5_RES_LOW + (1.0f - D5_RES_LOW) * (up > 1.0f ? 1.0f : up);
++#if !D5_RES_CVLAW
++            res_amp_ *= res_low_;
++#endif
++        }
++#ifdef D5_DBG_RES_AMP_MUL
++        res_amp_ *= D5_DBG_RES_AMP_MUL;
++#endif
+         static constexpr float kDecayFactors[8] = {31, 16, 12, 8, 5, 3, 2, 1};
+         res_decay_f_ = kDecayFactors[static_cast<int>(res_) >> 2 > 7
+                                          ? 7 : static_cast<int>(res_) >> 2];
+@@ -204,7 +326,7 @@
+         dc_out_ = 0.0f;
+ 
+         inc_ = freq_ / sr_;
+-        tvf_.start(spec_.tvf_env, sr_);
++        tvf_.start(spec_.tvf_env, sr_, lift_);
+         tva_.start(spec_.tva_env, sr_);
+     }
+ 
+@@ -246,7 +368,11 @@
+             cv += static_cast<float>(D5_TVF_BASE_OFFSET);
+             if (cv < 128.0f) cv = 128.0f;
+         }
+-        if (cv > kCutoffCeiling) cv = kCutoffCeiling;       // the chip's clamp
++        // fm1-d50: the ceiling holds the envelope's excursions, not the static base, which the ROM's key-following cap (note_on)
++        // already bounds: Roland's D-50 VST plays a cutoff-100 saw at note 24 bright to 8 kHz (4-8 kHz 13-24 dB above the flat
++        // 218 here), and at note 72 darker than 218 (-1.6 / -3.6 dB at 6 / 8 kHz), as the cap (264 .. 200) puts it.
++        const float ceiling = base_cv_ > kCutoffCeiling ? base_cv_ : kCutoffCeiling;
++        if (cv > ceiling) cv = ceiling;                     // the chip's clamp
+         cv += mod.cutoff * 100.0f;
+         if (cv > kCutoffMax) cv = kCutoffMax;
+         // fm1-d50: a held note with nothing moving (sustain, no LFO on pitch, cutoff or pulse width) asks for the same constants every
+@@ -254,7 +380,7 @@
+         {
+             float pwq = pw255_ + mod.pw * 255.0f;
+             if (pwq < 0.0f) pwq = 0.0f;
+-            if (pwq > 255.0f) pwq = 255.0f;
++            if (pwq > 448.0f) pwq = 448.0f;
+             if (mod_primed_ && cv == last_cv_ && pwq == last_pw_ && mod.pitch == last_pitch_) {
+                 if (res_on_) res_half_ = -1;
+                 return;
+@@ -268,16 +394,55 @@
+         inv_edge_ = 2.0f;
+         atten_ = 1.0f;
+         res_on_ = false;
++#ifndef D5_NO_PARTIAL_QUANT
++        quant_ = false;
++#endif
+         if (cv > 128.0f) {
+             edge_frac_ = 0.5f * fast_exp2(-(cv - 128.0f) * (1.0f / 16.0f));
++            // fm1-d50: the edge is never shorter than 2.5 output samples. Roland's D-50 VST rolls a cutoff-100 saw or square off at
++            // the same frequencies whatever the note (-1 dB at 6 kHz, -3 at 8, -6 at 11, -10 at 13.5 against an ideal edge, notes
++            // 24..60), which a half-cosine edge of 2.5 samples at 32 kHz gives; the edge measured in periods alone (cap 240..264)
++            // left the top octave 4..25 dB too bright and aliasing at high notes. Block rate, no per-sample cost.
++            // 2.57 since the suite (s35; scan 2.4 .. 2.8: suite errsum 825.3 at 2.5, 807.7 at 2.57 with 8 more cases passing,
++            // within tolerance, 2.65 and up much worse): the top harmonics of the open saw and square sit on the VST's within 1-2 dB.
++#ifndef D5_EDGE_MIN_SAMPLES
++#define D5_EDGE_MIN_SAMPLES 2.57f
++#endif
++            {
++                float emin = D5_EDGE_MIN_SAMPLES * inc_ * mod.pitch;
++                if (emin > 0.5f) emin = 0.5f;
++                if (edge_frac_ < emin) edge_frac_ = emin;
++            }
+             inv_edge_ = 1.0f / edge_frac_;
+             if (spec_.resonance > 0.0f) {
+                 res_on_ = true;
++                // fm1-d50: the resonance's own edge has a floor of its own, 2.9 samples: the VST's resonance at cutoff 80..100 sits at
++                // 5.2..5.5 kHz on notes 48..84 (2 x 2.9-3 samples at 32 kHz), where the 2.5-sample edge put it at 6.4..8.4 kHz.
++                // 2.83, not 2.9: the suite's resonance-30 saws at the cap (cutoff 80..100 note 60, 60..100 note 84, kf14 note 72)
++                // meet the VST's peak harmonics within 1.6 dB where 2.9 left them 2.8..4.1 dB low (2.7 / 3.1: worse again).
++#ifndef D5_RES_EDGE_MIN_SAMPLES
++#define D5_RES_EDGE_MIN_SAMPLES 2.83f
++#endif
++                {
++                    float rmin = D5_RES_EDGE_MIN_SAMPLES * inc_ * mod.pitch;
++                    if (rmin > 0.5f) rmin = 0.5f;
++// fm1-d50: the resonance sits a chip unit under the edge, on the EPROM's 2 * cutoff + 54. Roland's D-50 VST, saw, resonance
++// 30, note 24, cutoff 60..92: the resonance peak runs 15.7 units an octave on both sides, the engine's 76 cents (1 unit) high
++// with the plugin's +1 base. Offsets 0 / -0.5 / -0.75 / -1 / -1.25 / -1.5 tried on the resonant suite cases (r20, r30):
++// sum 320 / 298 / 284 / 270 / 264 / 269; the whole unit kept.
++// fm1-d50: 1.2 units under, not 1. A damped sine fitted to the VST's resonance on the low shelf (square, note 48, resonance 30,
++// chip 155..203) runs at 0.946-0.948 of the edge's half-period on every cutoff, 2^(-1.25/16).
++#ifndef D5_RES_CV_OFFSET
++#define D5_RES_CV_OFFSET -1.2f
++#endif
++                    const float ef = edge_frac_ * fast_exp2(-D5_RES_CV_OFFSET * (1.0f / 16.0f));
++                    inv_res_ = 1.0f / (ef > rmin ? ef : rmin);
++                }
+                 // One sample's worth of decay, for each half of the pulse.
+                 // The step in `over` is the phase step scaled by the edge;
+                 // pitch modulation moves it by well under a percent inside
+                 // a block, which the envelope cannot show.
+-                const float dover = inc_ * mod.pitch * inv_edge_;
++                const float dover = inc_ * mod.pitch * inv_res_;
+                 const float kp = fast_exp2(-0.125f * res_decay_f_ * dover);
+                 const float kn = fast_exp2(-0.125f * (res_decay_f_ + 0.25f) * dover);
+                 const float dc = fast_cos(0.5f * dover);   // one sample of turn
+@@ -287,12 +452,26 @@
+                 res_half_ = -1;          // re-seed exactly on the next sample
+                 // fade the resonance in over cutoff 128..144 (quarter sine)
+                 res_amp_eff_ = res_amp_;
+-                if (cv < 144.0f) {
+-                    res_amp_eff_ *= fast_sin((cv - 128.0f) * (1.0f / 64.0f));
++                // fm1-d50: the fade is a straight ramp over cutoff 128..144, not munt's quarter sine. Roland's D-50 VST, square,
++                // resonance 30, note 48 and saw note 72: its resonance (fitted against this engine's own, base and resonance apart)
++                // stands at 0.14 / 0.38 / 0.62 / 0.83 (note 48) and 0.18 / 0.48 / 0.76 / 1.0 (note 72) of full at chip 131 / 135 /
++                // 139 / 143, where the quarter sine gave 0.29 / 0.63 / 0.88 / 0.99.
++#ifndef D5_RES_FADE_SPAN
++#define D5_RES_FADE_SPAN 16.0f
++#endif
++                if (cv < 128.0f + D5_RES_FADE_SPAN) res_amp_eff_ *= (cv - 128.0f) * (1.0f / D5_RES_FADE_SPAN);
++#if D5_RES_CVLAW
++                {
++                    const float u = (cv - D5_RES_CVA) * (1.0f / (D5_RES_CVB - D5_RES_CVA));
++                    res_amp_eff_ *= u <= 0.0f ? res_low_ : (u >= 1.0f ? 1.0f : res_low_ + (1.0f - res_low_) * u);
+                 }
++#endif
+             }
+         } else if (cv < 128.0f) {
+-            atten_ = fast_exp2(-0.125f * (128.0f - cv));
++            atten_ = cv < kCutoffFloor ? 0.0f : fast_exp2(-0.125f * (128.0f - cv));
++#ifndef D5_NO_PARTIAL_QUANT
++            quant_ = cv < D5_PARTIAL_QUANT_CV;
++#endif
+         }
+         // Pulse width follows the chip's own law (LA32FloatWaveGenerator
+         // LA32Partial pair): the ROM maps the panel byte through the plain
+@@ -305,7 +484,7 @@
+         // pulse would put even harmonics within a dB of the fundamental).
+         float pw = pw255_ + mod.pw * 255.0f;
+         if (pw < 0.0f) pw = 0.0f;
+-        if (pw > 255.0f) pw = 255.0f;
++        if (pw > 448.0f) pw = 448.0f;
+         // The chip's pulse law, calibrated on Roland's D-50 VST with one
+         // square partial, dry: panel 0/25/50/75 give duties of 50/25/12.5/
+         // 6.25 % -- the spectral nulls sit at h4, h8 and h16 -- and panel
+@@ -317,8 +496,11 @@
+         // firmware writes T[panel] + velocity straight into the register
+         // (IC25 0x07E6-0x0805, 0x072A), so the register IS the panel scale.
+         // Until 03.09.2026 panel 1..50 were all squares here.
+-        pulse_frac_ = pw < 192.0f ? fast_exp2(-1.0f - pw * (1.0f / 64.0f))
+-                                  : 0.0625f;
++        // fm1-d50: and on past panel 75. The VST's square has its first spectral null at h18 / h24 / h31 for panel 80 / 90 / 100
++        // (duty 1/18, 1/24, 1/31: the same halving every 64 register units), not at h16 as the 1/16 floor said; and the PW LFO
++        // carries the register past 255 -- from panel 80 at depth 100 the VST's pulse narrows to 1/52 (register 300), so the
++        // modulated sum is clamped at 448, not at the panel's top.
++        pulse_frac_ = fast_exp2(-1.0f - pw * (1.0f / 64.0f));
+         h_frac_ = pulse_frac_ - edge_frac_;
+         if (h_frac_ < 0.0f) h_frac_ = 0.0f;
+         // The shape's DC: the half-cosine edges average to zero, so the
+@@ -329,16 +511,25 @@
+         dc_shape_ = h_frac_ > 0.0f ? 2.0f * pulse_frac_ - 1.0f
+                                    : 2.0f * edge_frac_ - 1.0f;
+         // A narrow pulse keeps its level: Roland's D-50 VST holds a square
+-        // within 0.5 dB from duty 0.5 down to the 1/16 floor (a fixed-
+-        // amplitude pulse would lose 6.4 dB at the floor, and ours did).
++        // within 0.5 dB from duty 0.5 down to 1/32 at panel 100 (a fixed-
++        // amplitude pulse would lose 6.4 dB at 1/16, and ours did).
+         // The sawtooth, a square ring-modulated with its cosine, is flat
+         // against the pulse width on both sides and needs nothing.
+-        if (spec_.waveform == Waveform::kSquare) {
+-            // the pulse the chip actually plays: never narrower than its edge pair
+-            const float d = pulse_frac_ > edge_frac_ ? pulse_frac_ : edge_frac_;
+-            pw_gain_ = fast_exp2(0.47f * fast_log2(0.25f / (d * (1.0f - d))));   // fm1-d50: no libm pow per block
+-        } else {
+-            pw_gain_ = 1.0f;
++        // fm1-d50: that holds for the panel width only. What the PW LFO adds on top is compensated a quarter as much: the VST's
++        // square swings h1..h4 by 10.2-10.5 dB peak to peak at base 40 / 60 / 80, depth 100, which the duty swing (read from the
++        // spectral nulls, the same on both sides) gives with 0.24 of the static law, and its sawtooth swings h2..h4 1.3 dB less
++        // than an uncompensated one, the same quarter. The duty is the one the chip plays, never narrower than its edge pair.
++        {
++            const float ps = fast_exp2(-1.0f - pw255_ * (1.0f / 64.0f));
++            const float ds = ps > edge_frac_ ? ps : edge_frac_;
++            const float dm = pulse_frac_ > edge_frac_ ? pulse_frac_ : edge_frac_;
++            const float ls = fast_log2(0.25f / (ds * (1.0f - ds)));
++            const float lm = dm == ds ? ls : fast_log2(0.25f / (dm * (1.0f - dm)));
++// fm1-d50: no static compensation. The VST's pulse keeps its height, not its level: its AC level is 4d(1-d) of the square's
++            // (panel 50 -3.6 dB, panel 100 -9.1 dB, DC left out); the earlier "level stays flat" read the full band with the pulse's DC
++            // in it. What the PW LFO adds still gets its 0.1128 (a quarter of the old static law), which the swing measurements keep.
++            const float g = 0.1128f * (lm - ls);
++            pw_gain_ = g == 0.0f ? 1.0f : fast_exp2(g);   // fm1-d50: no libm pow per block
+         }
+     }
+ 
+@@ -363,6 +554,7 @@
+         }
+         const float e = edge_frac_;
+         const float inv_e = inv_edge_;
++        const float inv_r = inv_res_;
+         const float h_frac = h_frac_;
+         const float atten = atten_;
+         const float inc = inc_;
+@@ -420,7 +612,7 @@
+                 float df = res_decay_f;
+                 int hi = 0;
+                 if (rr >= e_h) { sgn = -1.0f; rr -= e_h; df += 0.25f; hi = 1; }
+-                const float over = rr * inv_e;
++                const float over = rr * inv_r;
+                 if (hi != res_half) {
+                     res_half = hi;
+                     const float d0 = fast_exp2(-0.125f * df * over);
+@@ -438,9 +630,30 @@
+                 float r2 = phase;
+                 if (r2 >= 1.0f - half_e) r2 -= 1.0f;
+                 else if (r2 >= e_h - half_e && r2 >= half_e) r2 -= e_h;
++// fm1-d50: the window after the edge centre is 0.8 of munt's (D5_RES_WIN 3): with it the VST's filtered saws at resonance 30 keep
++// more of their upper harmonics (cutoff 40, note 60: h5..h10 were 11..23 dB low). The suite over the post-window's length:
++// 1.0 (munt) 481 / 751.3, 0.85 484 / 739.8, 0.8 485 / 729.5, 0.75 484 / 730.3, 0.68 482 / 731.7, 0.5 478 / 746.4, none 471 / 788.1.
++#ifndef D5_RES_WIN
++#define D5_RES_WIN 3
++#endif
++#ifndef D5_RES_WPOST
++#define D5_RES_WPOST 0.8f
++#endif
+                 if (r2 < half_e) {
+                     const float w = fast_sin(0.5f * r2 * inv_e);
++#if D5_RES_WIN == 1
++                    if (r2 < 0.0f) res *= w * w;        // the window only before the edge centre
++#elif D5_RES_WIN == 3
++                    if (r2 < 0.0f) res *= w * w;
++                    else if (r2 < D5_RES_WPOST * half_e) {
++                        const float wp = fast_sin(0.5f * r2 * inv_e * (1.0f / D5_RES_WPOST));
++                        res *= wp < 0.0f ? -wp : wp;
++                    }
++#elif D5_RES_WIN == 2
++                    (void)w;                            // no window
++#else
+                     res *= (r2 < 0.0f) ? w * w : (w < 0.0f ? -w : w);
++#endif
+                 }
+                 o += res * res_amp_eff;
+             }
+@@ -449,7 +662,11 @@
+                 // the chip's sawtooth: the finished square (resonance included)
+                 // ring-modulated by a phase-locked cosine of the fundamental,
+                 // on the UNSHIFTED phase (munt cpp:256-259)
+-                o *= fast_cos(phase);
++                // fm1-d50: inverted against the square, as Roland's D-50 VST has it. A saw with a square an octave above it
++                // (where the saw's octave-up fundamental meets the square's) sums 8.4 dB under the two powers there and summed
++                // 2.7 dB over here; and in ring structure 2 the VST's P1 + ring of two saws, which reads the same sign, sat 1.6 dB
++                // under ours at unison.
++                o *= -fast_cos(phase);
+             }
+ 
+             phase += inc * pitch;
+@@ -466,6 +683,9 @@
+             dc_last = dc_k * scale;
+             dcs[k] = dc_last;
+             out[k] = o * scale;
++#ifndef D5_NO_PARTIAL_QUANT
++            if (quant_) out[k] = static_cast<float>(static_cast<int>(out[k] * (1.0f / D5_PARTIAL_QUANT))) * D5_PARTIAL_QUANT;
++#endif
+         }
+         phase_ = phase;
+         res_half_ = res_half; res_sin_ = res_sin; res_cos_ = res_cos;
+@@ -495,6 +715,7 @@
+     float phase_ = 0.0f;
+     float base_cv_ = 128.0f;       // cutoffVal at env 0, chip units
+     float env_units_ = 0.0f;       // chip units per unit of envelope level
++    float lift_ = 0.0f;            // envelope level the attack starts from (a base under kCutoffFloor)
+     // Ceiling of the composed cutoff (base + envelope + modulation). munt
+     // reads 240 for the MT-32; Roland's D-50 VST says about 218: Intruder
+     // FX releases its TVF to full depth (target byte 66 on base 156, twice
+@@ -504,19 +725,33 @@
+     // sits in the 1.6 kHz band and at note 72 near 5 kHz, which is what
+     // 218 gives at both (a key-following 234/202 would put them at 3.2
+     // and 2.5-3.2 kHz).
++    // fm1-d50: 240 after all, munt's value. The 218 above was read while the envelope ran at twice its byte (Intruder FX's
++    // target reached 288 then); with the byte as it is, a saw at note 24 (keyfollow 1, read through each side's static map) gets
++    // base 60 / 70 / 80 + depth 100 to panel 92.5 on the VST, chip 239, where 218 held it at 82, and the VST's static map itself
++    // tops out near panel 93-95 there. Swings that stay under it (+8 / +16 / +25 / +33 for depth 25 / 50 / 75 / 100) match at
++    // notes 24, 36, 48 and 60 within 0.4 of a step.
+ #ifndef D5_CUTOFF_CEILING
+-#define D5_CUTOFF_CEILING 218.0f
++#define D5_CUTOFF_CEILING 240.0f
+ #endif
+     static constexpr float kCutoffCeiling = D5_CUTOFF_CEILING;
+-    static constexpr float kCutoffMax = 240.0f;   // munt's LA32 cutoff range
++    static constexpr float kCutoffFloor = 46.0f;   // fm1-d50: below it the VST's partial is silent
++#ifndef D5_CUTOFF_MAX
++// fm1-d50: the chip's cutoff register stops at 240 (munt's LA32 range), whatever the key-following cap above allows (264 at C1).
++// Roland's D-50 VST, saw at note 24, resonance 30: the resonance peak climbs 2691 / 3201 / 3807 Hz at panel 88 / 90 / 92 and
++// stays at 3975 Hz from 94 to 100 (chip 243..255 all read as 240); 272 here let it run on to the 5.5 kHz sample floor.
++#define D5_CUTOFF_MAX 240.0f
++#endif
++    static constexpr float kCutoffMax = D5_CUTOFF_MAX;
+     float edge_frac_ = 0.5f;       // cosine edge as fraction of the period
+     float inv_edge_ = 2.0f;        // 1/edge_frac_, a block constant
++    float inv_res_ = 2.0f;         // the resonance's: 1/max(edge_frac_, its floor)
+     float pulse_frac_ = 0.5f;
+     float h_frac_ = 0.0f;
+     float dc_shape_ = 0.0f;        // mean of the bare shape (duty imbalance)
+     float pw_gain_ = 1.0f;         // narrow-pulse level compensation (VST)
+     float dc_out_ = 0.0f;          // dc_shape_ with all output scaling on
+     float atten_ = 1.0f;           // sub-middle broadband attenuation
++    bool quant_ = false;           // fm1-d50: the chip's integer output step applies (see run)
+     bool res_on_ = false;
+     int res_half_ = -1;            // which half of the pulse the run is in
+     float res_sin_ = 0.0f;         // damped sine and its quadrature partner,
+@@ -527,6 +762,7 @@
+     float res_b_neg_ = 0.0f;       //     chip decays a quarter faster
+     float res_ = 1.0f;
+     float res_amp_ = 0.0f;
++    float res_low_ = 1.0f;
+     float res_amp_eff_ = 0.0f;
+     float res_decay_f_ = 8.0f;
+     bool mod_primed_ = false;      // fm1-d50: block_mod's memo
+--- a/third_party/picofaced5/include/d5_engine/d5_voice.h
++++ b/third_party/picofaced5/include/d5_engine/d5_voice.h
+@@ -57,10 +57,10 @@
+ // How far a partial follows one of the three LFOs. The panel writes this as
+ // +1..+3 / -1..-3 (which LFO, and in which direction) plus a depth.
+ #ifndef D5_TVA_LFO_DB
+-#define D5_TVA_LFO_DB 17.5f
++#define D5_TVA_LFO_DB 18.0f   // fm1-d50: 18 since s36 (suite scan 17 / 17.5 / 18 / 18.5)
+ #endif
+ #ifndef D5_TVF_LFO_UNITS
+-#define D5_TVF_LFO_UNITS 26.0f
++#define D5_TVF_LFO_UNITS 25.0f   // fm1-d50: 25 since s36 (suite scan 24 / 25 / 26 / 27)
+ #endif
+ #ifndef D5_PW_LFO_SWING
+ #define D5_PW_LFO_SWING 0.55f
+@@ -305,8 +305,7 @@
+                 const int chip = tva_chip_level(
+                     syn.tva_level_byte, syn.tva_velo_byte, syn.reso_byte,
+                     isPcm, syn.tva_bias_point, syn.tva_bias_level, key, v127);
+-                const float lvl = chip <= 0
+-                    ? 0.0f : fast_exp2((chip - 155) * 0.0625f);
++                const float lvl = fast_exp2((chip - 155) * 0.0625f);
+                 build_tva_env(syn.tva_bytes, key, v127, lvl, syn.tva_env);
+                 spec_.pcm_env[i] = syn.tva_env;
+             }
+@@ -436,7 +435,12 @@
+             // from depth 50 on), the cutoff swings kTvfLfoUnits chip units,
+             // and the amplitude ducks kTvaLfoDb dB peak to peak, downward
+             // from the static level.
+-            mod_[i].pw = kPwLfoSwing * spec_.pw_lfo[i].depth * lfo_value(l, spec_.pw_lfo[i])
++            // fm1-d50: the PW LFO only narrows the pulse from its base (D-50 kernel v1.06 0x10CE: (lfo + 0x4000) * (2d + d/2) * 257
++            // >> 16, unipolar), at most kPwLfoSwing of the register at depth 100 (the VST's 143 units from base 0); an inverted route runs the same span
++            // in counter-phase.
++            const float pw_d = spec_.pw_lfo[i].depth;
++            mod_[i].pw = kPwLfoSwing * 0.5f * (pw_d < 0.0f ? -pw_d : pw_d)
++                           * (1.0f + (pw_d < 0.0f ? -1.0f : 1.0f) * lfo_value(l, spec_.pw_lfo[i]))
+                        + 0.65f * spec_.pw_at[i] * at_;
+             mod_[i].cutoff = (kTvfLfoUnits / 100.0f) * spec_.tvf_lfo[i].depth * lfo_value(l, spec_.tvf_lfo[i])
+                            + 0.85f * spec_.tvf_at[i] * at_;   // VST: range 14 at full pressure lifts the centroid 583 -> 1018 Hz
+@@ -586,18 +590,22 @@
+         // whereas gating only the direct path is exactly the classic trick
+         // of hiding the carrier and keeping the metallic product. Muting
+         // partial 2 kills it (Roland's VST: P1 alone has no sidebands).
+-        // The product is formed from DC-free partials: the VST's product of
+-        // a narrow pulse with a sawtooth is 3 dB QUIETER than a square's,
+-        // where the DC leak term (dc * saw, a copy of the other partial)
+-        // made ours 3 dB louder. And its level sits above the plain
+-        // product of our 0.5-scaled partials: +3.3 dB with two synth
+-        // partials, +2.5 with one, +0.2 for PCM x PCM, on every pitch pair,
+-        // velocity and envelope level tried (the ratio to P1's direct
+-        // output is what was measured, so it tracks both TVAs).
++        // fm1-d50: the product is of the partials with their DC, less the pure DC x DC term the AC-coupled out never passes.
++        // Roland's D-50 VST, ring only, every pair of square PW 0 / 60 / 90 and saw PW 0 / 60: the level does not follow the
++        // pulses' width (a +-1 pulse times a +-1 pulse is +-1), within 0.7 dB of the raw product for all 25 pairs, where the
++        // DC-free product was 5 / 9 / 22 dB short for one, two narrow pulses. With both partials on, the leak terms (one pulse's
++        // DC times the other partial) come out against the direct partial: structure 2, squares PW 24 x 37, balance 33 / 50, P1
++        // and the ring add within 0.5 dB of each alone with the product inverted (as it was: -2.3 / -3.3 dB); structure 4, PCM 85
++        // x square PW 60 / 90: -0.5 dB with the square's DC turned round (a - 2 dc; raw -4.6 / -4.9). Two synth partials: the
++        // raw product inverted (ring_gain_ < 0, ring_dck_ 0); one: the DC turned round (ring_dck_ 2) -- inverting the whole
++        // product there broke structures 4 / 7 with a sawtooth or PCM partner (suite 2.5 -> 6.0, 1.9 -> 8.8).
++        // The level sits above the plain product of our 0.5-scaled partials: +3.3 dB with two synth partials, +2.5 with one,
++        // +0.2 for PCM x PCM, on every pitch pair, velocity and envelope level tried (the ratio to P1's direct output was
++        // measured, so it tracks both TVAs).
+         float second;
+         if (ring_) {
+             second = (spec_.partials_on & 0x2)
+-                         ? ring_gain_ * (a_raw - dca_raw) * (b_raw - dcb_raw) : 0.0f;
++                         ? ring_gain_ * ((a_raw - ring_dck_ * dca_raw) * (b_raw - ring_dck_ * dcb_raw) - dca_raw * dcb_raw) : 0.0f;
+         } else {
+             second = b - dcb;
+         }
+@@ -610,7 +618,10 @@
+         p2_pcm_ = st.p2 == PartialType::kPcm;
+         ring_ = st.ring;
+         const int ns = (st.p1 == PartialType::kSynth) + (st.p2 == PartialType::kSynth);
+-        ring_gain_ = ns == 2 ? 1.46f : (ns == 1 ? 1.33f : 1.0f);
++        // fm1-d50: with the PCM partials 2.4 dB down (kPcmScale) the products with PCM in them come back up: one PCM 1.33 -> 1.63,
++        // PCM x PCM 1.0 -> 1.58 (the VST's ring alone, partial 1 muted, structures 4 / 5 / 7: -1.9 / -1.6 / -4.0 dB short before).
++        ring_gain_ = ns == 2 ? -1.46f : (ns == 1 ? 1.63f : 1.58f);
++        ring_dck_ = ns == 2 ? 0.0f : 2.0f;   // see mix(): two synth partials, the raw product inverted; one, the DC turned round
+         // The firmware's balance curve (EPROM bank code 0xB450): the
+         // quieter side falls linearly to zero, the louder side RISES from
+         // the 80/80 center to 100 at full tilt -- a +2 dB emphasis the
+@@ -636,7 +647,7 @@
+     }
+ private:
+     bool p1_pcm_ = false, p2_pcm_ = false, ring_ = false;
+-    float ring_gain_ = 1.0f, w1_ = 1.0f, w2_ = 1.0f;
++    float ring_gain_ = 1.0f, ring_dck_ = 2.0f, w1_ = 1.0f, w2_ = 1.0f;
+ 
+     D5_INL static float lfo_value(const float l[3], const LfoRoute& r) {
+         const int i = (r.lfo < 0 || r.lfo > 2) ? 0 : r.lfo;
+--- a/third_party/picofaced5/tools/d5_extract/d5_sample_table.json
++++ b/third_party/picofaced5/tools/d5_extract/d5_sample_table.json
+@@ -946,10 +946,10 @@
+   {
+    "pcm": 95,
+    "name": "Loop19",
+-   "start": 4096,
+-   "end": 36864,
+-   "looped": true,
+-   "basis": "firmware attribute tables ic22@0xFF00/0xFF80: start page 0x42, length class 4; region loops whole; root borrowed from first constituent Vibes",
++   "start": 0,
++   "end": 32768,
++   "looped": true,
++   "basis": "firmware attribute tables ic22@0xFF00/0xFF80: start page 0x42, length class 4 (fm1-d50: Roland's D-50 VST plays it from word 0, page 0x40: its first 0.98 s match Marmba, Vibes, Xylo1, Xylo2 and Log_Bs in order, correlation 0.89-0.98); region loops whole; root borrowed from first constituent Vibes",
+    "pages": 16,
+    "root_hz": 500.0
+   },
